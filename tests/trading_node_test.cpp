@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "trading/system/trading_node.h"
+#include "system/trading_node.h"
 
 namespace {
 using namespace trading;

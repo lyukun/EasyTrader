@@ -4,8 +4,8 @@
 #include <iostream>
 #include <string>
 
-#include "trading/adapters/binance/client_factory.h"
-#include "trading/system/trading_node.h"
+#include "adapters/binance/client_factory.h"
+#include "system/trading_node.h"
 
 int main(int argc, char** argv) {
   spdlog::cfg::load_env_levels();

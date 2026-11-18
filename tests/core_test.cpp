@@ -14,13 +14,13 @@
 #include <utility>
 #include <vector>
 
-#include "trading/adapters/fake_clients.h"
-#include "trading/common/live_event_loop.h"
-#include "trading/model/order_book.h"
-#include "trading/system/trader.h"
-#include "trading/system/trading_kernel.h"
-#include "trading/trading/ema_cross_strategy.h"
-#include "trading/trading/order_book_imbalance_strategy.h"
+#include "adapters/fake/fake_clients.h"
+#include "common/live_event_loop.h"
+#include "model/order_book.h"
+#include "system/trader.h"
+#include "system/trading_kernel.h"
+#include "trading/ema_cross_strategy.h"
+#include "trading/order_book_imbalance_strategy.h"
 
 namespace {
 

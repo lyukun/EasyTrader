@@ -1,4 +1,4 @@
-#include "trading/python/python_strategy.h"
+#include "python/python_strategy.h"
 
 #include <pybind11/embed.h>
 #include <pybind11/stl.h>
@@ -12,11 +12,11 @@
 #include <string_view>
 #include <vector>
 
-#include "trading/common/live_event_loop.h"
-#include "trading/python/python_runtime.h"
-#include "trading/system/trading_kernel.h"
-#include "trading/system/trading_node.h"
-#include "trading/adapters/fake_clients.h"
+#include "common/live_event_loop.h"
+#include "python/python_runtime.h"
+#include "system/trading_kernel.h"
+#include "system/trading_node.h"
+#include "adapters/fake/fake_clients.h"
 
 namespace {
 namespace py = pybind11;

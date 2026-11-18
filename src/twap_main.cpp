@@ -4,9 +4,9 @@
 #include <chrono>
 #include <memory>
 
-#include "trading/system/trading_node.h"
-#include "trading/adapters/fake_clients.h"
-#include "trading/trading/twap_example_strategy.h"
+#include "system/trading_node.h"
+#include "adapters/fake/fake_clients.h"
+#include "trading/twap_example_strategy.h"
 
 int main() {
   spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [thread %t] %v");

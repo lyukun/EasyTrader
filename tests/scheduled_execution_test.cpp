@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-#include "trading/execution/scheduled_execution_algorithm.h"
+#include "execution/scheduled_execution_algorithm.h"
 
 namespace {
 

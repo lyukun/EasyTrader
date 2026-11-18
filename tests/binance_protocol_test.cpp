@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "trading/adapters/binance/protocol.h"
+#include "adapters/binance/protocol.h"
 
 namespace {
 using namespace trading::binance;

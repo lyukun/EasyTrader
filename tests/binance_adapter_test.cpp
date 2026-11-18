@@ -12,12 +12,12 @@
 #include <unordered_map>
 #include <vector>
 
-#include "trading/adapters/binance/data_client.h"
-#include "trading/adapters/binance/execution_client.h"
-#include "trading/adapters/binance/client_factory.h"
-#include "trading/common/live_event_loop.h"
-#include "trading/system/trading_kernel.h"
-#include "trading/system/trading_node.h"
+#include "adapters/binance/data_client.h"
+#include "adapters/binance/execution_client.h"
+#include "adapters/binance/client_factory.h"
+#include "common/live_event_loop.h"
+#include "system/trading_kernel.h"
+#include "system/trading_node.h"
 
 namespace {
 using namespace trading;

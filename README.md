@@ -34,7 +34,7 @@ A small live-trading architecture inspired by NautilusTrader. It demonstrates:
 
 ## Modules
 
-All headers and implementation files live together under `src/trading`.
+All headers and implementation files live together under `src`.
 
 - `model`: exact value types, domain events, commands, and public order books.
 - `common`: actor, message bus, event-sink port, and live event-loop primitives.
@@ -45,7 +45,8 @@ All headers and implementation files live together under `src/trading`.
 - `system`: the common `TradingKernel`, strategy manager, and live `TradingNode`.
   Named client factories supply adapters, metadata, and routing to the same Node.
 - `trading`: strategy actors, including the order-book imbalance example.
-- `adapters`: fake clients, order-book synchronization, and Binance Spot clients.
+- `adapters`: shared order-book synchronization, with fake clients in `fake/`
+  and Binance Spot clients in `binance/`.
 - `python`: the optional embedded interpreter, strategy bridge, and Python API.
 
 ## Build

@@ -14,9 +14,9 @@
 #include <utility>
 #include <vector>
 
-#include "trading/common/live_event_loop.h"
-#include "trading/system/trading_kernel.h"
-#include "trading/trading/twap_example_strategy.h"
+#include "common/live_event_loop.h"
+#include "system/trading_kernel.h"
+#include "trading/twap_example_strategy.h"
 
 namespace {
 

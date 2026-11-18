@@ -4,10 +4,10 @@
 #include <cstdlib>
 #include <memory>
 
-#include "trading/python/python_runtime.h"
-#include "trading/python/python_strategy.h"
-#include "trading/system/trading_node.h"
-#include "trading/adapters/fake_clients.h"
+#include "python/python_runtime.h"
+#include "python/python_strategy.h"
+#include "system/trading_node.h"
+#include "adapters/fake/fake_clients.h"
 
 int main(int argc, char** argv) {
   spdlog::cfg::load_env_levels();

@@ -9,9 +9,9 @@
 #include <utility>
 #include <vector>
 
-#include "trading/adapters/book_sync.h"
-#include "trading/adapters/fake_clients.h"
-#include "trading/data/data_engine.h"
+#include "adapters/book_sync.h"
+#include "adapters/fake/fake_clients.h"
+#include "data/data_engine.h"
 
 namespace {
 
