@@ -10,6 +10,7 @@
 #include "trading/model/identifiers.h"
 #include "trading/model/market_data.h"
 #include "trading/model/types.h"
+#include "trading/model/trading_state.h"
 
 namespace trading {
 
@@ -85,6 +86,12 @@ struct TwapConfig {
   std::chrono::milliseconds interval{0};
 };
 
+struct VwapConfig {
+  std::chrono::milliseconds interval{0};
+  // Relative expected market volume in each equal-duration time bucket.
+  std::vector<std::uint64_t> volume_profile;
+};
+
 struct SubmitOrder {
   ClientOrderId client_order_id;
   InstrumentId instrument_id;
@@ -100,6 +107,7 @@ struct SubmitOrder {
   std::optional<ExecAlgorithmId> exec_algorithm_id{std::nullopt};
   std::optional<TwapConfig> twap{std::nullopt};
   std::optional<ClientOrderId> exec_spawn_id{std::nullopt};
+  std::optional<VwapConfig> vwap{std::nullopt};
 };
 
 struct OrderAccepted {
@@ -152,6 +160,51 @@ struct OrderExpired {
   std::uint64_t ts_event;
 };
 
+struct CancelOrder {
+  ClientOrderId client_order_id;
+};
+
+struct OrderRecovered {
+  SubmitOrder order;
+  AccountId account_id;
+  ExecutionClientId execution_client_id;
+  VenueOrderId venue_order_id;
+  Quantity filled_quantity;
+  std::uint64_t ts_event;
+  OrderStatus status{OrderStatus::Accepted};
+};
+
+struct OrderCancelRejected {
+  ClientOrderId client_order_id;
+  std::string reason;
+  std::uint64_t ts_event{0};
+};
+
+struct OrderSubmissionUnknown {
+  ClientOrderId client_order_id;
+  std::string reason;
+  std::uint64_t ts_event{0};
+};
+
+struct AccountState {
+  AccountId account_id;
+  std::unordered_map<Currency, AccountBalance> balances;
+  bool snapshot;
+  std::uint64_t ts_event;
+};
+
+struct BookSyncStatus {
+  InstrumentId instrument_id;
+  bool ready;
+  std::uint64_t ts_event;
+};
+
+struct ExecutionConnectivity {
+  ExecutionClientId client_id;
+  bool ready;
+  std::uint64_t ts_event;
+};
+
 struct TradingStateChanged {
   TradingState state;
   std::uint64_t ts_event;
@@ -170,6 +223,7 @@ using RuntimeMessage =
     std::variant<QuoteTick, TradeTick, Bar, OrderBookDeltas, OrderBookDepth,
                  OrderAccepted, OrderUpdated, OrderFilled, OrderCanceled,
                  OrderDenied, OrderRejected, OrderExpired,
-                 TradingStateChanged>;
+                 TradingStateChanged, AccountState, BookSyncStatus,
+                 ExecutionConnectivity, OrderCancelRejected, OrderSubmissionUnknown, OrderRecovered>;
 
 }  // namespace trading

@@ -4,8 +4,37 @@
 #include <thread>
 
 #include "trading/adapters/book_sync.h"
+#include "trading/system/trading_node.h"
 
 namespace trading {
+
+ClientComponents FakeClientFactory::create(const ClientContext& context) const {
+  if (config_.market_data_interval.count() <= 0 || config_.max_notional.raw() <= 0) {
+    throw std::invalid_argument("invalid fake client configuration");
+  }
+  ClientComponents result;
+  const InstrumentId id{"BTC-USD", "SIM"};
+  result.instruments.push_back(Instrument{id, "BTC", "USD", 2, 8,
+      Price::fromString("0.01"), Quantity::fromString("0.00000001"),
+      Quantity::fromString("0.00000001"), Quantity::fromString("1000")});
+  const auto starting_balance = Money::fromString("1000000", "USD");
+  result.accounts.push_back(Account{"SIM-001", "SIM", "USD", starting_balance,
+      AccountBalance::cash(starting_balance), Money::zero("USD"), Money::zero("USD")});
+  result.notional_limits.push_back({id, config_.max_notional});
+  result.data_clients.push_back(std::make_unique<FakeMarketDataClient>(
+      context.event_sink, context.io_executor, config_.market_data_ticks, config_.market_data_interval));
+  result.execution_clients.push_back({std::make_unique<FakeExecutionClient>(
+      context.event_sink, context.io_executor), true, true});
+  return result;
+}
+
+TradingNodeConfig makeFakeNodeConfig(FakeClientConfig clients, std::chrono::milliseconds duration) {
+  TradingNodeConfig result;
+  result.run_duration = duration;
+  result.prioritize_events = true;
+  result.addClientFactory("SIM", std::make_shared<FakeClientFactory>(std::move(clients)));
+  return result;
+}
 
 void FakeMarketDataClient::start(std::size_t ticks,
                                  std::chrono::milliseconds interval) {

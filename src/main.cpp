@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "trading/system/trading_node.h"
+#include "trading/adapters/fake_clients.h"
 #include "trading/trading/ema_cross_strategy.h"
 #include "trading/trading/example_strategy.h"
 #include "trading/trading/order_book_imbalance_strategy.h"
@@ -11,7 +12,7 @@
 int main() {
   spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [thread %t] %v");
   spdlog::cfg::load_env_levels();
-  trading::TradingNode node;
+  trading::TradingNode node(trading::makeFakeNodeConfig());
   node.addStrategy(std::make_unique<trading::ExampleStrategy>());
 
   auto imbalance = std::make_unique<trading::OrderBookImbalanceStrategy>(

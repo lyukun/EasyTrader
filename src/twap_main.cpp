@@ -5,12 +5,13 @@
 #include <memory>
 
 #include "trading/system/trading_node.h"
+#include "trading/adapters/fake_clients.h"
 #include "trading/trading/twap_example_strategy.h"
 
 int main() {
   spdlog::set_pattern("[%Y-%m-%d %H:%M:%S.%e] [%^%l%$] [thread %t] %v");
   spdlog::cfg::load_env_levels();
-  trading::TradingNodeConfig config;
+  auto config = trading::makeFakeNodeConfig();
   config.run_duration = std::chrono::seconds(1);
   trading::TradingNode node(config);
   const trading::InstrumentId instrument{"BTC-USD", "SIM"};

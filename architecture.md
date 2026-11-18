@@ -18,7 +18,7 @@ on the core thread.
 Applications configure strategies and run the node:
 
 ```cpp
-trading::TradingNode node;
+trading::TradingNode node(trading::makeFakeNodeConfig());
 node.addStrategy(std::make_unique<trading::OrderBookImbalanceStrategy>(config));
 node.run();
 ```
@@ -50,12 +50,14 @@ component and strategy callback runs on the same core thread.
 | --- | --- | --- |
 | `TradingNode` | Live runtime, adapter composition, and lifecycle | Trading rules |
 | `EventSink` | Adapter-facing port for runtime messages | Scheduling policy |
-| `LiveEventLoop` | Unbounded MPSC ingress and batches sorted by priority | Domain validation |
+| `LiveEventLoop` | Unbounded MPSC ingress, FIFO or configured priority dispatch | Domain validation |
 | `TradingKernel` | Common-core ownership and typed runtime dispatch | Venue protocol logic |
 | `DataEngine` | Validates data, updates the cache, then publishes | Portfolio accounting |
 | `RiskEngine` | Pre-trade validation, trading state, inflight reservations | Venue acceptance |
 | `ExecutionEngine` | Execution-client routing and order lifecycle handling | Account calculations |
-| `TwapAlgorithm` | Exact child sizing, timer scheduling, primary progress | Venue protocol logic |
+| `ScheduledExecutionAlgorithm` | Plan validation, child submission, timers, primary progress, cancellation | Quantity allocation policy, venue protocol logic |
+| `TwapAlgorithm` | Equal time slice plan with exact lot allocation | Timer state, child lifecycle |
+| `VwapAlgorithm` | Volume-profile slice plan with bucket gaps | Timer state, child lifecycle, volume forecasting |
 | `Scheduler` | Core-thread timed callbacks and cancellation | Trading decisions |
 | `Portfolio` | Valuation, fill accounting, positions, PnL, and equity | Long-term persistence |
 | `Cache` | In-memory state, indexes, histories, books, atomic fill commit | Accounting policy |
@@ -63,6 +65,62 @@ component and strategy callback runs on the same core thread.
 | `Trader` | Strategy registration, startup, shutdown, and context injection | Engine state |
 | `PythonRuntime` | Embedded CPython lifetime and core-thread ownership | Trading rules |
 | `PythonStrategy` | Python lifecycle and event callbacks through the strategy interface | Engine state |
+
+## Client factories and Node lifecycle
+
+`TradingNode` in `system` is shared by simulation and live adapters. Its runtime
+configuration contains executor size, optional run duration, ingress ordering,
+central risk configuration, and named `ClientFactory` registrations. It has no
+exchange-specific members or protocol branches. Zero duration runs until `stop()`.
+
+A factory creates fresh `ClientComponents` for each node using `ClientContext`
+(`EventSink` and the shared I/O executor). Components include instruments,
+accounts, book definitions, default notional limits, data clients, execution
+clients and routing, and an optional callback to cancel shared network resources.
+Grouping one venue's components permits its data and execution clients to share
+an HTTP client while the node remains independent of their implementation.
+Factories construct clients without starting background workers or emitting events.
+
+```cpp
+trading::TradingNodeConfig runtime;
+runtime.run_duration = std::chrono::seconds(30);
+runtime.addClientFactory("SIM", std::make_shared<trading::FakeClientFactory>());
+runtime.addClientFactory("BINANCE",
+    std::make_shared<trading::binance::SpotClientFactory>(binance_config));
+trading::TradingNode node(runtime);
+node.addStrategy(std::make_unique<MyStrategy>());
+node.run();
+```
+
+Node registers all instruments and accounts before books and execution routes.
+Factory names and client IDs must be unique. Duplicate definitions, missing
+execution accounts, conflicting venue routes, or multiple default routes fail
+before starting clients. Multiple execution clients on one venue may be registered,
+but only one can claim the venue route; select others by execution client ID.
+Explicit central risk limits override factory defaults. Public-data-only nodes
+need no account or execution client. Kernel also supports direct composition
+without an initial default execution client.
+
+`DataClient` and `ExecutionClient` implement `ClientLifecycle`: `start`,
+`requestStop`, and `stop`. Node starts strategy subscriptions, execution clients,
+then data clients. `requestStop` must be nonblocking and wake workers; `stop` waits
+for client-owned workers. Synchronous clients can use the default no-op lifecycle.
+Node owns and joins the shared Folly executor, including work from fake clients.
+
+Shutdown halts new submissions, stops execution-algorithm timers, requests every
+client to stop, cancels shared I/O, waits for clients and the executor, drains
+final events on the core thread, and finally stops strategies. Start failures and
+stop failures use this same cleanup path; one client's failure does not skip
+cleanup of the others. The original startup or callback error is preserved.
+`stop()` may be requested from another thread, and each Node can run only once.
+Nodes and strategies are constructed and destroyed on their owning core thread.
+
+The simulation convenience function `makeFakeNodeConfig()` selects a
+`FakeClientFactory`, priority ingress, and a 500 ms run. Simulation tick count,
+tick interval, and notional defaults live in `FakeClientConfig`, rather than in
+the generic runtime config. `SpotClientFactory` selects Binance clients;
+`execution_enabled=false` creates only public market data. Adapter-specific Node
+subclasses are not required.
 
 ## Threading and dispatch
 
@@ -73,8 +131,9 @@ component and strategy callback runs on the same core thread.
 instead of mutating the cache or portfolio or calling strategy handlers.
 
 `LiveEventLoop` takes up to 128 messages from its single MPSC queue per batch.
-It stably sorts the batch by priority: trading-state changes first, order events
-second, and market data last. Messages with equal priority retain their dequeue
+Nodes default to FIFO ingress. With `prioritize_events=true`, as selected by
+`makeFakeNodeConfig()`, it stably sorts the batch by priority: trading-state changes
+first, order events second, and market data last. Messages with equal priority retain their dequeue
 order. Messages arriving while a batch executes wait for a later batch; priority
 does not move them ahead of queued messages outside the current batch. Full
 batches schedule a continuation through `EventBase`, allowing timers and other
@@ -88,8 +147,9 @@ failures propagate to the caller.
 `MessageBus` asserts thread ownership. Strategies call
 `context().submitOrder(order)` synchronously on the core thread. The context
 invokes `TradingKernel::submitOrder` directly, including routing, risk checks,
-and the execution-client call. TWAP targets enter the algorithm synchronously;
-its first child is immediate and later children run on core-thread timers.
+and the execution-client call. TWAP and VWAP targets enter their algorithms
+synchronously; their child orders run on the core thread, immediately or through
+timers according to the execution plan.
 Orders never enter the event queue; only incoming
 market data, lifecycle events, and trading-state events use that queue.
 
@@ -185,8 +245,8 @@ snapshot and normal updates.
 
 ### Submit order
 
-This path describes direct orders and each child submitted by TWAP. TWAP primary
-orders enter the algorithm first, rather than being sent to an execution client.
+This path describes direct orders and each child submitted by TWAP or VWAP.
+Algorithm primary orders enter the algorithm before any client submission.
 
 ![Submit order flow](docs/architecture/submit-order-flow.svg)
 
@@ -325,7 +385,7 @@ Applications construct a shared interpreter before creating Python strategies:
 
 ```cpp
 auto runtime = std::make_shared<trading::PythonRuntime>("python/strategies");
-trading::TradingNode node;
+trading::TradingNode node(trading::makeFakeNodeConfig());
 node.addStrategy(std::make_unique<trading::PythonStrategy>(
     runtime, "python-example", "example_strategy", "ExampleStrategy"));
 node.run();
@@ -392,7 +452,7 @@ interpreter provides no process isolation or callback timeout.
 ## Cache state and portfolio queries
 
 Instruments and accounts are registered before processing market data or
-orders. `TradingNode` installs the demo `BTC-USD.SIM` instrument, `SIM-001`
+orders. `FakeClientFactory` installs the demo `BTC-USD.SIM` instrument, `SIM-001`
 account, and `SIM-EXEC` execution client. Custom composition roots register
 definitions and clients through `TradingKernel::addInstrument`, `addAccount`,
 and `addExecutionClient`.
@@ -459,10 +519,55 @@ implements a smaller surface:
 - Cash-style linear accounting only; no FX conversion, derivative settlement,
   inverse/quanto PnL, margin, leverage, or liquidation model.
 - No execution reconciliation, emulation, or throttling.
-- One limit-order TWAP algorithm; no market-order pricing or automatic child retries.
+- Limit-order TWAP and forecast-profile VWAP algorithms; no market-order pricing
+  or automatic child retries.
 
 Unsupported behavior should be rejected explicitly rather than approximated by
 the implemented cash and linear-product rules.
+
+## Scheduled execution
+
+TWAP and VWAP derive from `ScheduledExecutionAlgorithm`. Each implements
+`createPlan(order, instrument)` and returns an `ExecutionPlan`, a vector of
+`ExecutionSlice{quantity, delay_before}`. The common base owns all mutable
+execution schedules and child ID mappings. This follows the parent project's
+separation between algorithm policy and common spawning/lifecycle facilities,
+with a smaller base specialized for finite time-slice plans.
+
+`delay_before` is relative to primary submission for the first slice and to the
+preceding child submission for later slices. A first delay of zero submits
+synchronously. Every subsequent delay is positive. For example:
+
+| Algorithm plan | Quantities | Relative delays | Ideal submission offsets |
+| --- | --- | --- | --- |
+| TWAP, target 3, interval 100 ms | 1, 1, 1 | 0, 100, 100 ms | 0, 100, 200 ms |
+| VWAP, target 4, profile `{0, 1, 0, 3}` | 1, 3 | 100, 200 ms | 100, 300 ms |
+
+The base validates the complete plan before reserving IDs or submitting a child:
+the plan must contain 1 to 1024 slices, sum exactly to the primary quantity,
+respect instrument quantity limits and lot size, use supported delays, and have
+no child ID collisions. `Scheduler::kMaxDelay` defines the common delay bound
+used by both plan validation and `LiveEventLoop`.
+
+Each schedule retains one pending timer, its plan, the next slice index, and an
+`ExecutionState`. `ExecutionStatus` has `Running`, `Completed`, `Stopped`, and
+`Failed`; completion requires actual fills, rather than exhausted timers.
+Existing `TwapStatus`/`VwapStatus` and `TwapExecutionState`/`VwapExecutionState`
+names are aliases to these common definitions. Kernel and node query APIs and
+the two typed algorithm configurations retain their existing signatures.
+
+The base generates child IDs, clears all algorithm parameters from children,
+and submits through the kernel's synchronous routing/risk/execution callback.
+It handles child events after cache/portfolio updates, cancellation, stop,
+submission/timer errors, and callback lifetime guards. A late callback submits
+one child and then waits the next planned delay. It does not catch up by issuing
+several children at once. `Scheduler` supplies timed callbacks; allocation
+policy stays in the concrete algorithms.
+
+`scheduled_execution_test` verifies invalid plan rejection before side effects,
+nonuniform delays, child identity, delayed-start cancellation, stale callbacks,
+synchronous denial, and initial timer failure. Existing TWAP/VWAP tests cover
+allocation and execution outcomes through the kernel.
 
 ## TWAP execution
 
@@ -539,3 +644,243 @@ describes its primary/spawned order model.
 
 [upstream-twap]: https://github.com/nautechsystems/nautilus_trader/blob/develop/python/tests/strategies/ema_cross_twap.py
 [upstream-algorithms]: https://github.com/nautechsystems/nautilus_trader/blob/develop/docs/concepts/execution/algorithms.md
+
+## VWAP execution
+
+`VwapAlgorithm` generates a volume-profile plan for the shared scheduled
+execution base, following the parent project's primary/spawned order boundary.
+The kernel owns both
+algorithms when a scheduler is configured. VWAP receives a typed `VwapConfig`
+containing `interval` and `volume_profile`: a vector of nonnegative integer
+weights for consecutive equal-duration buckets. The strategy supplies the
+forecast, which stays fixed for this execution. The parent currently provides
+native TWAP and custom algorithm infrastructure, rather than a native VWAP to
+copy.
+
+For a target of 6 with `VwapConfig{100ms, {1, 2, 3}}`, the ideal plan is:
+
+| Bucket | Expected volume weight | Child quantity | Submission offset |
+| ------ | ---------------------- | -------------- | ----------------- |
+| 0 | 1 | 1 | 0 ms |
+| 1 | 2 | 2 | 100 ms |
+| 2 | 3 | 3 | 200 ms |
+
+The ideal bucket quantity is `target * weight / sum(weights)`. Allocation uses
+integer instrument lots: each bucket first receives the floor of its ideal lot
+count, then remaining lots go to the largest fractional remainders. Ties favor
+earlier buckets. Exact integer arithmetic covers both large weight sums and
+large products. Planned child quantities sum exactly to the target.
+
+Zero allocations produce no child. An allocation below the instrument minimum
+carries forward to the next positive allocation until a valid child can be
+formed. A final undersized remainder joins the last valid child. This can shift
+small portions of the forecast between buckets. The complete plan is validated
+before submission; an allocation exceeding the instrument maximum denies the
+primary. For example, with lot size 0.1 and minimum quantity 0.3, a target of 1
+and weights `{1, 1, 7, 1}` becomes one child of 1 in bucket 2.
+
+Bucket indexes determine delays even when intervening buckets are empty. A
+leading empty bucket delays the first submission. For `{0, 1, 0, 3, 0}`, the two
+children start at offsets 100 and 300 ms with a 100 ms interval. Later timers
+wait the original gap after the preceding submission; a delayed callback sends
+one child and preserves the next gap. There is no catch-up burst or guaranteed
+wall-clock completion deadline. No timer is retained for trailing empty buckets.
+
+VWAP accepts 1 to 1024 buckets, at least one positive weight, and at most 1024
+retained executions. The interval is positive and both it and the full bucket
+span must fit the live scheduler's unsigned 32-bit millisecond delay range.
+Limit price and target quantity must align to instrument increments. Orders
+require IOC or FOK; child orders retain the strategy, side, limit price, client
+selection, and reduce-only flag, and clear algorithm parameters before calling
+`submitDirect`. Each child goes through current routing and risk checks.
+
+`VwapExecutionState` records the primary, planned child IDs, submitted quantity,
+filled quantity, status, and last failure reason. `Completed` means actual fills
+reach the target, including after all children were submitted. A route or risk
+denial, rejection, cancellation, expiry, changed child quantity/price, or
+submission/timer exception stops scheduling and marks the execution `Failed`.
+There are no automatic retries; existing child fills continue updating progress
+after a failure or stop. `cancelVwap` cancels future timers and marks `Stopped`;
+already submitted venue orders remain live. Node shutdown stops both algorithms.
+
+TWAP, VWAP, and direct orders share ID protection. Primaries and planned child
+IDs stay reserved for the algorithm instance's lifetime, including children not
+yet in the cache. Query VWAP state through `TradingKernel::vwapExecution` or
+`TradingNode::vwapExecution`. `VwapExampleStrategy` submits once on its first
+quote; `vwap_demo` uses the plan above and verifies final position 6.
+
+## Binance Spot adapter
+
+`adapters/binance` is a separate Blade library over `trading_core`. It follows
+the parent Binance adapter's split between market data, execution, HTTP requests,
+and adapter-owned synchronization. `SpotClientFactory` provides these clients
+and their initialization data to the common `TradingNode`; simulation uses
+`FakeClientFactory` through the same runtime and lifecycle.
+
+`Config` defaults to testnet, `BTCUSDT`, public data only, a 1,000-level seed
+snapshot, and a per-order notional cap of 100 quote-currency units. Set
+`execution_enabled` to connect the authenticated client, and `testnet=false` to
+select mainnet. Load HMAC API credentials with `loadCredentialsFromEnvironment()`.
+Credentials are never included in adapter logs or order journals.
+
+```cpp
+trading::binance::Config config;
+config.symbols = {"BTCUSDT", "ETHUSDT"};
+config.execution_enabled = true;
+config.loadCredentialsFromEnvironment();
+config.order_journal_path = ".binance_spot_orders.json";
+config.max_notional_per_order = trading::Decimal::fromString("100");
+trading::TradingNodeConfig runtime;
+runtime.addClientFactory("BINANCE",
+    std::make_shared<trading::binance::SpotClientFactory>(config));
+trading::TradingNode node(runtime);
+// Attach strategies with node.addStrategy(...), then run on this same core thread.
+node.run(std::chrono::minutes(1));
+```
+
+The demo is an observer: enabling its execution client synchronizes accounts and
+orders but does not install a strategy or submit orders. The constructor loads
+instrument definitions before starting producers. Symbols are native exchange
+symbols such as `BTCUSDT.BINANCE`; only configured symbols are traded or restored.
+
+### Protocol models
+
+`adapters/binance/protocol.h` defines the REST request parameters, response models,
+market messages, and user-stream messages. `protocol.cpp` owns JSON field mappings
+and serialization. `parse*` functions decode responses and websocket envelopes;
+`toJson` encodes modeled response/message fields, and `toParameters` encodes REST
+requests. Signed subscription requests have a separate `signaturePayload` with
+the WS API's sorted, unescaped fields.
+
+Prices, quantities, and commissions remain decimal strings in protocol models.
+Integer IDs retain their full precision, and timestamp field names explicitly
+end in `_ms`. Adapter normalization converts these values into core fixed-point
+types and nanoseconds. Optional fields model nullable commission assets and
+book-ticker timestamps. `ExecutionReport::orderClientOrderId()` resolves the
+original client order ID carried by a cancellation report.
+
+`HttpClient` exposes typed `submitOrder`, `cancelOrder`, `queryOrder`, `openOrders`,
+and `accountTrades` methods. For example, reconciliation reads
+`status.executed_quantity` and `trade.commission_asset`. Market and user messages
+use `std::variant`; the execution worker queues typed user messages. Raw exchange
+JSON does not enter the order or market-data business logic.
+
+Models cover the fields consumed by the current adapter. Additional JSON fields
+are ignored, so encoding a decoded model preserves that projection rather than
+the entire original payload. Unsupported event and filter types have explicit
+ignored/unknown variants. Venue status strings retain their original values for
+business dispatch. The local order journal remains an independent storage format.
+
+`binance_protocol_test` checks wire field names, request formatting, optional and
+nullable fields, combined envelopes, cancellation identity, integer/decimal
+precision, round trips, and malformed-input handling without credentials.
+
+### Transport and market data
+
+`Transport` is an injectable HTTPS/WSS port. The implementation uses Boost.Beast,
+Asio, and OpenSSL with certificate verification, hostname verification, TLS SNI,
+bounded messages, operation deadlines, ping/pong handling, and interruptible
+stream shutdown. Worker threads perform network I/O; they never access mutable
+core cache state. `HttpClient` signs REST query strings, accounts for endpoint
+request weight, honors HTTP 429/418 cooldowns, and synchronizes timestamps against
+server time. It never automatically retries a mutating request.
+
+`DataClient` subscribes to `@depth@100ms`, `@bookTicker`, `@trade`, and
+`@kline_1m` combined streams. Price and quantity strings retain fixed-point
+precision. Zero-sized depth levels become deletes, each wire update ends with
+`kBookFlagLast`, and an empty update advances adapter sequencing without emitting
+an empty domain event. Spot book ticker messages can omit both event type and
+event time; receipt time is used in that case. Only closed K lines become bars.
+
+Each symbol owns a `BookSyncTracker`. The websocket reader continues buffering
+diffs while a separate worker fetches the REST snapshot. A gap, reconnect, buffer
+overflow that needs a newer snapshot, or a stale book starts recovery. The tracker
+accepts a snapshot only if it bridges all retained updates. Initial REST depth is
+limited by `depth_limit`; levels beyond that seed are known only after updates.
+
+Recovery sends `BookSyncStatus{ready=false}`, the complete clear/add snapshot,
+each buffered diff, then `BookSyncStatus{ready=true}`. A live node uses FIFO
+ingress, so the completion marker cannot overtake the replay. These notifications
+describe synchronization progress; they do not control order submission. Strategies
+receive each complete snapshot or incremental batch and can submit orders during
+recovery replay, subject to normal risk checks and execution-client availability.
+The execution client does not consult market-data synchronization state.
+A stale book is reseeded after
+`book_stale_timeout` even when other streams on the connection remain active.
+
+### Orders, reconciliation, and persistence
+
+`SpotExecutionClient` supports base-quantity LIMIT orders with GTC/IOC/FOK,
+base-quantity MARKET orders, and cancellation by client order ID. It uses signed
+REST for commands and `userDataStream.subscribe.signature` on WebSocket API for
+execution reports and balance events. Spot reduce-only orders are rejected.
+Conditional orders, order lists, cancel-replace/amendment, quote-quantity market
+orders, margin, futures, and other order types are outside the current core model.
+The exchange enforces additional dynamic filters and order-count limits.
+
+REST acknowledgements establish venue order identity; individual fills come from
+user reports or `/myTrades`, with actual prices, trade IDs, and commission assets.
+Venue IDs are scoped by symbol; fill IDs include account and symbol. Duplicate
+reports are suppressed in the adapter and fills remain idempotent in the core.
+An increase in cumulative quantity beyond known fills triggers reconciliation
+before processing terminal state. Trade history requests paginate when needed.
+
+A timeout, transport failure, HTTP 5xx, or an ambiguous Binance execution code
+emits `OrderSubmissionUnknown` and keeps the order submitted and funds reserved.
+It disables new trading and queries `/order` by the original client order ID;
+it never resubmits the order. Repeated “order not found” responses for an unknown
+submission keep trading disabled until venue evidence resolves the outcome.
+Definitive rejections release the local order reservation. Failed cancellations
+emit `OrderCancelRejected` and query the current order state.
+
+On connection establishment and at `reconciliation_interval`, the client loads
+open orders for configured symbols, checks tracked active or unknown orders,
+recovers missing trades, and refreshes account balances. After reconnect it stays
+disabled until this succeeds. Pre-existing orders are imported as external orders
+with their already-filled quantity as a baseline; those historic fills are not
+replayed into a fresh cache.
+
+The default `.binance_spot_orders.json` records order identities before a submit
+can reach the network, then checkpoints lifecycle state. Writes use fsync and
+atomic rename, with an exclusive process lock. Restart restores active and
+unknown orders for reconciliation without resubmitting them. The journal validates
+account ID and testnet/mainnet selection. Use a separate journal for each account
+and process; an empty path disables persistence. It does not persist the full
+strategy, portfolio, or cache history. Prior IDs remain reserved in the journal.
+Shutdown stops producers and drains their final events on the core thread; it
+does not cancel venue orders automatically.
+
+### Live accounting and risk
+
+`Account::external_balances` selects authoritative multi-currency spot balances.
+`AccountState` applies snapshots or changed-asset updates to `Account::balances`;
+older balance events are ignored. `balance` exposes the configured base currency
+for existing callers. Cash availability is checked against the funding asset:
+quote currency for a buy and base currency for a sell. Local reservations prevent
+overspending between commands; they are conservative when the venue has already
+locked the same funds.
+
+Fills update order state, session positions, and `fees_by_currency` without
+debiting balances again. Commissions in BTC, BNB, or another asset retain their
+currency. Initial inventory is represented by venue balances; session positions
+represent observed trading changes, not total account holdings. Historical cost
+basis is not reconstructed. Multi-asset live account equity returns no value
+until valuation of all assets and initial inventory is implemented.
+
+Local checks enforce lot sizes, market quantity limits, tick sizes, static
+notional limits, and the configured per-order cap. Market orders use the latest
+quote for indicative risk pricing, with a 1% reserve on buys; this is not an
+execution-price cap. Use marketable IOC limit orders when a strict price bound is
+required. Values remain subject to the core's nine-decimal fixed-point range.
+
+`binance_adapter_test` exercises signed requests and subscriptions, snapshot
+bridging and replay ordering, submissions during book recovery, ambiguous submissions, REST/UDS
+deduplication, partial fills, multi-currency fees, cancellation, missed fills after
+disconnect, order restoration, market parameters, and FIFO ingress without keys.
+`binance_demo --public-check` checks real public REST connectivity. Authenticated
+testnet order acceptance requires the user's testnet credentials and a separate
+explicit trading strategy.
+
+Protocol references: [Binance Spot REST API](https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md),
+[market streams](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md),
+and [WebSocket API](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-api.md).

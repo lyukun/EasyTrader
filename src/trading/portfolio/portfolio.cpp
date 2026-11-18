@@ -39,7 +39,7 @@ Price weightedPrice(Price lhs, std::uint64_t lhs_quantity, Price rhs,
 }
 
 OrderState applyFillToOrder(const OrderState& current,
-                            const OrderFilled& fill) {
+                            const OrderFilled& fill, bool external_balances) {
   if (current.status != OrderStatus::Accepted &&
       current.status != OrderStatus::PartiallyFilled) {
     throw std::logic_error("only open orders can be filled");
@@ -52,22 +52,32 @@ OrderState applyFillToOrder(const OrderState& current,
       fill.ts_event < current.ts_last) {
     throw std::invalid_argument("fill does not match the open order");
   }
-  if (fill.fee && fill.fee->currency() != current.fees.currency()) {
+  if (!external_balances && fill.fee && fill.fee->currency() != current.fees.currency()) {
     throw std::invalid_argument("fill fee currency does not match order account");
   }
 
   auto next = current;
   const auto previous_filled = next.filled_quantity.raw();
   const auto new_filled = previous_filled + fill.quantity.raw();
-  next.average_price = next.average_price
-                           ? weightedPrice(*next.average_price, previous_filled,
-                                           fill.price, fill.quantity.raw())
-                           : std::optional<Price>(fill.price);
+  // An imported partial order may have no historical average. Keep it unknown
+  // instead of presenting the next fill's price as the average of all fills.
+  if (next.average_price) {
+    next.average_price = weightedPrice(*next.average_price, previous_filled,
+                                       fill.price, fill.quantity.raw());
+  } else if (previous_filled == 0) {
+    next.average_price = fill.price;
+  }
   next.filled_quantity = Quantity::fromRaw(new_filled);
   next.leaves_quantity =
       Quantity::fromRaw(next.order.quantity.raw() - new_filled);
   if (fill.fee) {
-    next.fees = next.fees.checkedAdd(*fill.fee);
+    if (fill.fee->currency() == next.fees.currency()) {
+      next.fees = next.fees.checkedAdd(*fill.fee);
+    }
+    auto [it, inserted] = next.fees_by_currency.try_emplace(
+        fill.fee->currency(), Money::zero(fill.fee->currency()));
+    static_cast<void>(inserted);
+    it->second = it->second.checkedAdd(*fill.fee);
   }
   next.ts_last = fill.ts_event;
   next.status = next.leaves_quantity.isZero() ? OrderStatus::Filled
@@ -78,6 +88,22 @@ OrderState applyFillToOrder(const OrderState& current,
 Account applyFillToAccount(const Account& current, const OrderFilled& fill,
                            const Instrument& instrument,
                            const Money& realized_delta) {
+  if (current.external_balances) {
+    auto next = current;
+    if (realized_delta.currency() == next.base_currency) {
+      next.realized_pnl = next.realized_pnl.checkedAdd(realized_delta);
+    }
+    if (fill.fee) {
+      auto [it, inserted] = next.fees_by_currency.try_emplace(
+          fill.fee->currency(), Money::zero(fill.fee->currency()));
+      static_cast<void>(inserted);
+      it->second = it->second.checkedAdd(*fill.fee);
+      if (fill.fee->currency() == next.base_currency) {
+        next.fees = next.fees.checkedAdd(*fill.fee);
+      }
+    }
+    return next;
+  }
   if (current.base_currency != instrument.quote_currency ||
       realized_delta.currency() != current.base_currency) {
     throw std::invalid_argument(
@@ -131,7 +157,7 @@ bool Portfolio::apply(const OrderFilled& fill) {
     throw std::logic_error("fill account is not cached");
   }
 
-  auto next_order = applyFillToOrder(*current_order, fill);
+  auto next_order = applyFillToOrder(*current_order, fill, current_account->external_balances);
   const auto position_id =
       Cache::makePositionId(current_account->id, fill.instrument_id);
   const auto* current_position = cache_.position(position_id);
@@ -148,7 +174,12 @@ bool Portfolio::apply(const OrderFilled& fill) {
                      0,
                      0}
           : *current_position;
-  const auto realized_delta = next_position.apply(fill, *instrument);
+  auto position_fill = fill;
+  if (current_account->external_balances && position_fill.fee &&
+      position_fill.fee->currency() != instrument->quote_currency) {
+    position_fill.fee.reset();
+  }
+  const auto realized_delta = next_position.apply(position_fill, *instrument);
   auto next_account = applyFillToAccount(
       *current_account, fill, *instrument, realized_delta);
 
@@ -253,6 +284,10 @@ std::optional<Money> Portfolio::markValue(
 }
 
 std::optional<Money> Portfolio::equity(const AccountId& account_id) const {
+  if (const auto* account = cache_.account(account_id); account && account->external_balances) {
+    // Live multi-asset spot equity needs prices for every asset, including initial inventory.
+    return std::nullopt;
+  }
   const auto* account = cache_.account(account_id);
   if (account == nullptr) {
     return std::nullopt;

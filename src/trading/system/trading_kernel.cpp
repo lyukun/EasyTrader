@@ -7,21 +7,32 @@ namespace trading {
 
 TradingKernel::TradingKernel(ExecutionClient& default_client,
                              RiskEngineConfig risk_config, Scheduler* scheduler)
+    : TradingKernel(std::move(risk_config), scheduler) {
+  execution_engine_.registerClient(default_client, true, true);
+}
+
+TradingKernel::TradingKernel(RiskEngineConfig risk_config, Scheduler* scheduler)
     : portfolio_(cache_),
       risk_engine_(cache_, std::move(risk_config)),
       data_engine_(cache_, message_bus_),
-      execution_engine_(cache_, portfolio_, message_bus_, default_client),
+      execution_engine_(cache_, portfolio_, message_bus_),
       strategy_context_(
           cache_, message_bus_,
           [this](const SubmitOrder& order) { submitOrder(order); },
           [this](InstrumentId instrument_id, BookType book_type) {
             addOrderBook(std::move(instrument_id), book_type);
-          }),
+          },
+          [this](const CancelOrder& order) { cancelOrder(order); }),
       trader_(strategy_context_) {
   if (scheduler) {
     twap_ = std::make_unique<TwapAlgorithm>(
         cache_, message_bus_, *scheduler,
-        [this](const SubmitOrder& order) { submitDirect(order); });
+        [this](const SubmitOrder& order) { submitDirect(order); },
+        [this](const ClientOrderId& id) { return ownsAlgorithmOrderId(id); });
+    vwap_ = std::make_unique<VwapAlgorithm>(
+        cache_, message_bus_, *scheduler,
+        [this](const SubmitOrder& order) { submitDirect(order); },
+        [this](const ClientOrderId& id) { return ownsAlgorithmOrderId(id); });
   }
   wireComponentEvents();
 }
@@ -86,22 +97,26 @@ void TradingKernel::process(const OrderBookDepth& message) {
 
 void TradingKernel::submitOrder(const SubmitOrder& order) {
   message_bus_.assertOwner();
+  if (ownsAlgorithmOrderId(order.client_order_id)) {
+    throw std::invalid_argument("client order ID belongs to an execution algorithm");
+  }
   if (order.exec_algorithm_id) {
-    if (*order.exec_algorithm_id != "TWAP" || !twap_) {
-      message_bus_.publish(OrderDenied{order.client_order_id,
-                                       "execution algorithm is not available",
-                                       order.ts_init});
+    if (*order.exec_algorithm_id == "TWAP" && twap_) {
+      twap_->submit(order);
       return;
     }
-    twap_->submit(order);
+    if (*order.exec_algorithm_id == "VWAP" && vwap_) {
+      vwap_->submit(order);
+      return;
+    }
+    message_bus_.publish(OrderDenied{order.client_order_id,
+                                     "execution algorithm is not available",
+                                     order.ts_init});
     return;
   }
-  if (twap_ && twap_->ownsOrderId(order.client_order_id)) {
-    throw std::invalid_argument("client order ID belongs to a TWAP execution");
-  }
-  if (order.twap) {
+  if (order.twap || order.vwap) {
     message_bus_.publish(OrderDenied{
-        order.client_order_id, "TWAP parameters require exec_algorithm_id",
+        order.client_order_id, "execution parameters require exec_algorithm_id",
         order.ts_init});
     return;
   }
@@ -131,6 +146,14 @@ void TradingKernel::refreshOrderState(const ClientOrderId& id,
   if (twap_) {
     twap_->process(id, terminal_failure);
   }
+  if (vwap_) {
+    vwap_->process(id, terminal_failure);
+  }
+}
+
+bool TradingKernel::ownsAlgorithmOrderId(const ClientOrderId& id) const {
+  return (twap_ && twap_->ownsOrderId(id)) ||
+         (vwap_ && vwap_->ownsOrderId(id));
 }
 
 bool TradingKernel::cancelTwap(const ClientOrderId& id) {
@@ -138,16 +161,29 @@ bool TradingKernel::cancelTwap(const ClientOrderId& id) {
   return twap_ && twap_->cancel(id);
 }
 
+bool TradingKernel::cancelVwap(const ClientOrderId& id) {
+  message_bus_.assertOwner();
+  return vwap_ && vwap_->cancel(id);
+}
+
 void TradingKernel::stopAlgorithms() {
   message_bus_.assertOwner();
   if (twap_) {
     twap_->stop();
+  }
+  if (vwap_) {
+    vwap_->stop();
   }
 }
 
 const TwapExecutionState* TradingKernel::twapExecution(
     const ClientOrderId& id) const {
   return twap_ ? twap_->execution(id) : nullptr;
+}
+
+const VwapExecutionState* TradingKernel::vwapExecution(
+    const ClientOrderId& id) const {
+  return vwap_ ? vwap_->execution(id) : nullptr;
 }
 
 void TradingKernel::process(const OrderAccepted& event) {
@@ -180,6 +216,31 @@ void TradingKernel::process(const OrderExpired& event) {
 
 void TradingKernel::process(const TradingStateChanged& event) {
   risk_engine_.setTradingState(event.state);
+  message_bus_.publish(event);
+}
+
+void TradingKernel::cancelOrder(const CancelOrder& order) {
+  message_bus_.assertOwner();
+  execution_engine_.cancel(order);
+}
+
+void TradingKernel::process(const AccountState& event) {
+  cache_.updateAccount(event);
+  message_bus_.publish(event);
+}
+
+void TradingKernel::process(const BookSyncStatus& event) {
+  message_bus_.publish(event);
+}
+
+void TradingKernel::process(const ExecutionConnectivity& event) {
+  message_bus_.publish(event);
+}
+
+void TradingKernel::process(const OrderCancelRejected& event) { message_bus_.publish(event); }
+void TradingKernel::process(const OrderSubmissionUnknown& event) { message_bus_.publish(event); }
+void TradingKernel::process(const OrderRecovered& event) {
+  cache_.recoverOrder(event);
   message_bus_.publish(event);
 }
 

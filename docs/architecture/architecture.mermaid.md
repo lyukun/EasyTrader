@@ -91,6 +91,62 @@ component and strategy callback runs on the same core thread.
 | `MessageBus` | Synchronous typed publish/subscribe on the owner thread | Cross-thread transport |
 | `Trader` | Strategy registration, startup, shutdown, and context injection | Engine state |
 
+## Client factories and Node lifecycle
+
+`TradingNode` in `system` is shared by simulation and live adapters. Its runtime
+configuration contains executor size, optional run duration, ingress ordering,
+central risk configuration, and named `ClientFactory` registrations. It has no
+exchange-specific members or protocol branches. Zero duration runs until `stop()`.
+
+A factory creates fresh `ClientComponents` for each node using `ClientContext`
+(`EventSink` and the shared I/O executor). Components include instruments,
+accounts, book definitions, default notional limits, data clients, execution
+clients and routing, and an optional callback to cancel shared network resources.
+Grouping one venue's components permits its data and execution clients to share
+an HTTP client while the node remains independent of their implementation.
+Factories construct clients without starting background workers or emitting events.
+
+```cpp
+trading::TradingNodeConfig runtime;
+runtime.run_duration = std::chrono::seconds(30);
+runtime.addClientFactory("SIM", std::make_shared<trading::FakeClientFactory>());
+runtime.addClientFactory("BINANCE",
+    std::make_shared<trading::binance::SpotClientFactory>(binance_config));
+trading::TradingNode node(runtime);
+node.addStrategy(std::make_unique<MyStrategy>());
+node.run();
+```
+
+Node registers all instruments and accounts before books and execution routes.
+Factory names and client IDs must be unique. Duplicate definitions, missing
+execution accounts, conflicting venue routes, or multiple default routes fail
+before starting clients. Multiple execution clients on one venue may be registered,
+but only one can claim the venue route; select others by execution client ID.
+Explicit central risk limits override factory defaults. Public-data-only nodes
+need no account or execution client. Kernel also supports direct composition
+without an initial default execution client.
+
+`DataClient` and `ExecutionClient` implement `ClientLifecycle`: `start`,
+`requestStop`, and `stop`. Node starts strategy subscriptions, execution clients,
+then data clients. `requestStop` must be nonblocking and wake workers; `stop` waits
+for client-owned workers. Synchronous clients can use the default no-op lifecycle.
+Node owns and joins the shared Folly executor, including work from fake clients.
+
+Shutdown halts new submissions, stops execution-algorithm timers, requests every
+client to stop, cancels shared I/O, waits for clients and the executor, drains
+final events on the core thread, and finally stops strategies. Start failures and
+stop failures use this same cleanup path; one client's failure does not skip
+cleanup of the others. The original startup or callback error is preserved.
+`stop()` may be requested from another thread, and each Node can run only once.
+Nodes and strategies are constructed and destroyed on their owning core thread.
+
+The simulation convenience function `makeFakeNodeConfig()` selects a
+`FakeClientFactory`, priority ingress, and a 500 ms run. Simulation tick count,
+tick interval, and notional defaults live in `FakeClientConfig`, rather than in
+the generic runtime config. `SpotClientFactory` selects Binance clients;
+`execution_enabled=false` creates only public market data. Adapter-specific Node
+subclasses are not required.
+
 ## Threading and dispatch
 
 ```mermaid

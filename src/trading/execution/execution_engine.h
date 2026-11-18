@@ -17,12 +17,15 @@ struct ExecutionRoute {
 
 class ExecutionEngine {
  public:
+  ExecutionEngine(Cache& cache, Portfolio& portfolio, MessageBus& message_bus);
   ExecutionEngine(Cache& cache, Portfolio& portfolio, MessageBus& message_bus,
                   ExecutionClient& default_client);
 
-  void registerClient(ExecutionClient& client, bool route_for_venue = false);
+  void registerClient(ExecutionClient& client, bool route_for_venue = false,
+                      bool default_route = false);
   std::optional<ExecutionRoute> route(const SubmitOrder& order) const;
   void submit(const SubmitOrder& order, const ExecutionRoute& route);
+  void cancel(const CancelOrder& command);
   void process(const OrderAccepted& event);
   void process(const OrderUpdated& event);
   void process(const OrderFilled& event);

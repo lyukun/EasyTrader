@@ -36,6 +36,7 @@ struct OrderState {
   std::uint64_t ts_submitted{0};
   std::uint64_t ts_accepted{0};
   std::uint64_t ts_last{0};
+  std::unordered_map<Currency, Money> fees_by_currency{};
 };
 
 class Cache {
@@ -44,6 +45,8 @@ class Cache {
 
   void addInstrument(Instrument instrument);
   void addAccount(Account account);
+  void updateAccount(const AccountState& event);
+  void recoverOrder(const OrderRecovered& event);
   void storeQuote(const QuoteTick& quote);
   void storeTrade(const TradeTick& trade);
   bool storeBar(const Bar& bar);

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 #include "trading/model/identifiers.h"
 #include "trading/model/types.h"
@@ -50,6 +51,11 @@ struct Account {
   Money realized_pnl;
   Money fees;
   AccountType type{AccountType::Cash};
+  // Live spot balances are authoritative venue state, updated independently of fills.
+  bool external_balances{false};
+  std::unordered_map<Currency, AccountBalance> balances{};
+  std::unordered_map<Currency, Money> fees_by_currency{};
+  std::uint64_t ts_balance{0};
 };
 
 }  // namespace trading

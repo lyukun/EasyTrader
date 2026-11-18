@@ -17,6 +17,19 @@ prebuilt_cc_library(
     deps = [":fmt"],
 )
 
+prebuilt_cc_library(
+    name = "openssl_crypto",
+    hdrs = [],
+    static_library = "third_party/openssl/lib/libcrypto.a",
+)
+
+prebuilt_cc_library(
+    name = "openssl_ssl",
+    hdrs = [],
+    static_library = "third_party/openssl/lib/libssl.a",
+    deps = [":openssl_crypto"],
+)
+
 cc_library(
     name = "trading_core",
     srcs = [
@@ -26,7 +39,9 @@ cc_library(
         "src/trading/common/live_event_loop.cpp",
         "src/trading/data/data_engine.cpp",
         "src/trading/execution/execution_engine.cpp",
+        "src/trading/execution/scheduled_execution_algorithm.cpp",
         "src/trading/execution/twap_algorithm.cpp",
+        "src/trading/execution/vwap_algorithm.cpp",
         "src/trading/model/order_book.cpp",
         "src/trading/model/trading_state.cpp",
         "src/trading/model/types.cpp",
@@ -39,8 +54,9 @@ cc_library(
         "src/trading/trading/example_strategy.cpp",
         "src/trading/trading/order_book_imbalance_strategy.cpp",
         "src/trading/trading/twap_example_strategy.cpp",
+        "src/trading/trading/vwap_example_strategy.cpp",
     ],
-    hdrs = glob(["src/trading/**/*.h"], exclude=["src/trading/python/**/*.h"]),
+    hdrs = glob(["src/trading/**/*.h"], exclude=["src/trading/python/**/*.h", "src/trading/adapters/binance/**/*.h"]),
     deps = [":folly", ":spdlog"],
     export_incs = ["src"],
 )
@@ -51,9 +67,41 @@ cc_binary(
     deps = [":trading_core"],
 )
 
+cc_library(
+    name = "binance_adapter",
+    srcs = glob(["src/trading/adapters/binance/*.cpp"]),
+    hdrs = glob(["src/trading/adapters/binance/*.h"]),
+    deps = [":trading_core", ":openssl_ssl"],
+    export_incs = ["src"],
+)
+
+cc_binary(
+    name = "binance_demo",
+    srcs = ["src/binance_main.cpp"],
+    deps = [":binance_adapter", ":trading_core"],
+)
+
+cc_binary(
+    name = "binance_adapter_test",
+    srcs = ["tests/binance_adapter_test.cpp"],
+    deps = [":binance_adapter", ":trading_core"],
+)
+
+cc_binary(
+    name = "binance_protocol_test",
+    srcs = ["tests/binance_protocol_test.cpp"],
+    deps = [":binance_adapter"],
+)
+
 cc_binary(
     name = "core_test",
     srcs = ["tests/core_test.cpp"],
+    deps = [":trading_core"],
+)
+
+cc_binary(
+    name = "trading_node_test",
+    srcs = ["tests/trading_node_test.cpp"],
     deps = [":trading_core"],
 )
 
@@ -72,6 +120,24 @@ cc_binary(
 cc_binary(
     name = "twap_test",
     srcs = ["tests/twap_test.cpp"],
+    deps = [":trading_core"],
+)
+
+cc_binary(
+    name = "vwap_demo",
+    srcs = ["src/vwap_main.cpp"],
+    deps = [":trading_core"],
+)
+
+cc_binary(
+    name = "vwap_test",
+    srcs = ["tests/vwap_test.cpp"],
+    deps = [":trading_core"],
+)
+
+cc_binary(
+    name = "scheduled_execution_test",
+    srcs = ["tests/scheduled_execution_test.cpp"],
     deps = [":trading_core"],
 )
 

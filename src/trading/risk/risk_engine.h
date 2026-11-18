@@ -27,7 +27,7 @@ class RiskEngine {
                               Decimal max_notional);
 
  private:
-  // reservation 是用来存冻结金额的
+  // reservation 是用来存冻结金额的，profolio 中的 position 是实际情况
   struct Reservation {
     AccountId account_id;
     InstrumentId instrument_id;

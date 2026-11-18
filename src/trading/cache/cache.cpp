@@ -123,6 +123,46 @@ void Cache::submitOrder(const ClientOrderId& client_order_id,
   inflight_orders_.insert(client_order_id);
 }
 
+void Cache::updateAccount(const AccountState& event) {
+  auto& current = accounts_.at(event.account_id);
+  if (!current.external_balances) {
+    throw std::logic_error("account is not configured for venue balances");
+  }
+  if (event.ts_event < current.ts_balance) { return; }
+  auto next = current;
+  if (event.snapshot) { next.balances.clear(); }
+  for (const auto& [currency, balance] : event.balances) {
+    if (!balance.isValid() || currency != balance.total.currency()) {
+      throw std::invalid_argument("invalid venue account balance");
+    }
+    next.balances.insert_or_assign(currency, balance);
+  }
+  const auto balance = next.balances.find(next.base_currency);
+  next.balance = balance == next.balances.end()
+                     ? AccountBalance::cash(Money::zero(next.base_currency))
+                     : balance->second;
+  next.ts_balance = event.ts_event;
+  current = std::move(next);
+}
+
+void Cache::recoverOrder(const OrderRecovered& event) {
+  if (orders_.contains(event.order.client_order_id)) { return; }
+  if (event.filled_quantity >= event.order.quantity) {
+    throw std::invalid_argument("recovered order must have remaining quantity");
+  }
+  if (event.status == OrderStatus::Submitted && !event.filled_quantity.isZero()) {
+    throw std::invalid_argument("submitted recovered order cannot have fills");
+  }
+  addOrder(event.order, event.account_id, event.execution_client_id);
+  submitOrder(event.order.client_order_id, 0);
+  if (event.status == OrderStatus::Submitted) { return; }
+  acceptOrder({event.order.client_order_id, event.venue_order_id, event.ts_event});
+  auto& order = orders_.at(event.order.client_order_id);
+  order.filled_quantity = event.filled_quantity;
+  order.leaves_quantity = Quantity::fromRaw(event.order.quantity.raw() - event.filled_quantity.raw());
+  if (!event.filled_quantity.isZero()) { order.status = OrderStatus::PartiallyFilled; }
+}
+
 void Cache::acceptOrder(const OrderAccepted& event) {
   auto& state = orders_.at(event.client_order_id);
   if (state.status != OrderStatus::Submitted || event.venue_order_id.empty() ||

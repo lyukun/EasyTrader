@@ -16,6 +16,7 @@
 #include "trading/python/python_runtime.h"
 #include "trading/system/trading_kernel.h"
 #include "trading/system/trading_node.h"
+#include "trading/adapters/fake_clients.h"
 
 namespace {
 namespace py = pybind11;
@@ -272,10 +273,7 @@ void testInvalidStrategies(
 }
 
 void testLiveNode(const std::shared_ptr<trading::PythonRuntime>& runtime) {
-  trading::TradingNodeConfig config;
-  config.market_data_ticks = 1;
-  config.market_data_interval = 5ms;
-  config.run_duration = 200ms;
+  auto config = trading::makeFakeNodeConfig(trading::FakeClientConfig{1, 5ms}, 200ms);
   trading::TradingNode node(config);
   node.addStrategy(std::make_unique<trading::PythonStrategy>(
       runtime, "python-test", "strategy_fixtures", "SubmitOnQuote"));

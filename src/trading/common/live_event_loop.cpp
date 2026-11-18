@@ -30,7 +30,13 @@ int priority(const RuntimeMessage& message) {
                     std::is_same_v<T, TradeTick> ||
                     std::is_same_v<T, Bar> ||
                     std::is_same_v<T, OrderBookDeltas> ||
-                    std::is_same_v<T, OrderBookDepth>);
+                    std::is_same_v<T, OrderBookDepth> ||
+                    std::is_same_v<T, AccountState> ||
+                    std::is_same_v<T, BookSyncStatus> ||
+                    std::is_same_v<T, ExecutionConnectivity> ||
+                    std::is_same_v<T, OrderCancelRejected> ||
+                    std::is_same_v<T, OrderSubmissionUnknown> ||
+                    std::is_same_v<T, OrderRecovered>);
       return 0;
     }
   }, message);
@@ -59,7 +65,7 @@ Scheduler::TimerId LiveEventLoop::scheduleAfter(std::chrono::milliseconds delay,
     throw std::logic_error("scheduler accessed outside the core thread");
   }
   if (timers_stopped_ || !callback || delay.count() <= 0 ||
-      delay.count() > std::numeric_limits<std::uint32_t>::max() ||
+      delay > kMaxDelay ||
       timers_.size() >= 1024 || next_timer_id_ == std::numeric_limits<TimerId>::max()) {
     throw std::invalid_argument("invalid timer or scheduler capacity exceeded");
   }
@@ -103,9 +109,11 @@ void LiveEventLoop::drain() noexcept {
       batch.push_back(std::move(message));
     }
 
-    std::stable_sort(batch.begin(), batch.end(), [](const auto& lhs, const auto& rhs) {
-      return priority(*lhs) > priority(*rhs);
-    });
+    if (prioritize_events_) {
+      std::stable_sort(batch.begin(), batch.end(), [](const auto& lhs, const auto& rhs) {
+        return priority(*lhs) > priority(*rhs);
+      });
+    }
 
     for (auto& event : batch) {
       handler_(std::move(*event));
@@ -136,6 +144,14 @@ void LiveEventLoop::run() {
   if (callback_error_) {
     std::rethrow_exception(callback_error_);
   }
+}
+
+void LiveEventLoop::flush() {
+  if (std::this_thread::get_id() != owner_) {
+    throw std::logic_error("event ingress must be flushed on the core thread");
+  }
+  while (!queue_.empty() && !callback_error_) { drain(); }
+  if (callback_error_) { std::rethrow_exception(callback_error_); }
 }
 
 void LiveEventLoop::stop() {

@@ -50,14 +50,18 @@ std::optional<OrderDenied> RiskEngine::execute(
     return OrderDenied{order.client_order_id, "account is not cached",
                        order.ts_init};
   }
-  if (order.order_type != OrderType::Limit) {
+  if (order.order_type != OrderType::Limit && !account->external_balances) {
     return OrderDenied{order.client_order_id,
                        "market order risk pricing is not supported",
                        order.ts_init};
   }
-  if (order.quantity.isZero() || order.limit_price.raw() <= 0) {
+  if (order.quantity.isZero() ||
+      (order.order_type == OrderType::Limit && order.limit_price.raw() <= 0)) {
     return OrderDenied{order.client_order_id,
                        "quantity and price must be positive", order.ts_init};
+  }
+  if (order.order_type == OrderType::Market && cache_.quote(order.instrument_id) == nullptr) {
+    return OrderDenied{order.client_order_id, "market order requires a cached quote", order.ts_init};
   }
 
   const auto notional_raw = calculateNotionalRaw(order, *instrument);
@@ -137,6 +141,12 @@ std::optional<std::string> RiskEngine::validate(
       order.quantity > instrument.max_quantity) {
     return "quantity is outside instrument limits";
   }
+  if (order.order_type == OrderType::Market &&
+      ((!instrument.market_min_quantity.isZero() && order.quantity < instrument.market_min_quantity) ||
+       (!instrument.market_max_quantity.isZero() && order.quantity > instrument.market_max_quantity) ||
+       (!instrument.market_lot_size.isZero() && order.quantity.raw() % instrument.market_lot_size.raw() != 0))) {
+    return "quantity is outside market-order instrument limits";
+  }
 
   // Require quantity to be an exact multiple of the instrument lot size
   if (order.quantity.raw() % instrument.lot_size.raw() != 0) {
@@ -144,8 +154,12 @@ std::optional<std::string> RiskEngine::validate(
   }
 
   // Require limit price to be an exact multiple of the instrument tick size
-  if (order.limit_price.raw() % instrument.tick_size.raw() != 0) {
+  if (order.order_type == OrderType::Limit && order.limit_price.raw() % instrument.tick_size.raw() != 0) {
     return "price is not aligned to tick size";
+  }
+  if (notional_raw < instrument.min_notional.raw() ||
+      (instrument.max_notional.raw() > 0 && notional_raw > instrument.max_notional.raw())) {
+    return "order notional is outside venue limits";
   }
 
   // Enforce the configured quote-currency notional limit for this instrument
@@ -182,6 +196,31 @@ std::optional<std::string> RiskEngine::validate(
   }
 
   // Prevent cash accounts from selling more than unreserved long inventory
+  if (account.external_balances) {
+    if (order.reduce_only) { return "reduce-only is not supported for spot"; }
+    const auto& currency = order.side == OrderSide::Buy
+                               ? instrument.quote_currency : instrument.base_currency;
+    const auto balance = account.balances.find(currency);
+    if (balance == account.balances.end()) { return "funding asset is not available"; }
+    cpp_int reserved = 0;
+    for (const auto& [id, reservation] : reservations_) {
+      static_cast<void>(id);
+      if (reservation.account_id != account.id) { continue; }
+      const auto* reserved_instrument = cache_.instrument(reservation.instrument_id);
+      if (reserved_instrument == nullptr) { continue; }
+      if (reservation.side == OrderSide::Buy && reserved_instrument->quote_currency == currency) {
+        reserved += reservation.notional_raw;
+      } else if (reservation.side == OrderSide::Sell && reserved_instrument->base_currency == currency) {
+        reserved += reservation.quantity_raw;
+      }
+    }
+    const cpp_int required = order.side == OrderSide::Buy
+                                 ? cpp_int(notional_raw) : cpp_int(order.quantity.raw());
+    if (reserved + required > balance->second.free.raw()) {
+      return "insufficient unreserved spot balance";
+    }
+    return std::nullopt;
+  }
   if (account.type == AccountType::Cash && order.side == OrderSide::Sell) {
     const auto long_quantity =
         position_raw > 0 ? static_cast<std::uint64_t>(position_raw) : 0;
@@ -211,8 +250,17 @@ std::optional<std::string> RiskEngine::validate(
 
 std::optional<std::int64_t> RiskEngine::calculateNotionalRaw(
     const SubmitOrder& order, const Instrument& instrument) const {
+  cpp_int price = order.limit_price.raw();
+  if (order.order_type == OrderType::Market) {
+    const auto* quote = cache_.quote(order.instrument_id);
+    if (quote == nullptr) { return std::nullopt; }
+    // Indicative risk pricing, with a 1% reserve on market buys. This does not impose
+    // an exchange execution-price cap; use a marketable IOC limit order for that.
+    price = order.side == OrderSide::Buy ? (cpp_int(quote->ask.raw()) * 101 + 99) / 100
+                                        : cpp_int(quote->bid.raw());
+  }
   const cpp_int notional =
-      cpp_int(order.limit_price.raw()) * order.quantity.raw() *
+      price * order.quantity.raw() *
       instrument.contract_multiplier.raw() /
       (cpp_int(Price::kScale) * Price::kScale);
   if (notional < 0 || notional > std::numeric_limits<std::int64_t>::max()) {

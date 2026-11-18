@@ -18,6 +18,11 @@ struct Instrument {
   Quantity min_quantity;
   Quantity max_quantity;
   Decimal contract_multiplier{Decimal::fromString("1")};
+  Decimal min_notional{};
+  Decimal max_notional{};
+  Quantity market_lot_size{};
+  Quantity market_min_quantity{};
+  Quantity market_max_quantity{};
 };
 
 }  // namespace trading

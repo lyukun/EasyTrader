@@ -10,6 +10,7 @@
 #include "trading/data/data_engine.h"
 #include "trading/execution/execution_engine.h"
 #include "trading/execution/twap_algorithm.h"
+#include "trading/execution/vwap_algorithm.h"
 #include "trading/portfolio/portfolio.h"
 #include "trading/risk/risk_engine.h"
 #include "trading/system/trader.h"
@@ -18,6 +19,8 @@ namespace trading {
 
 class TradingKernel {
  public:
+  explicit TradingKernel(RiskEngineConfig risk_config = {},
+                         Scheduler* scheduler = nullptr);
   explicit TradingKernel(ExecutionClient& default_client,
                          RiskEngineConfig risk_config = {},
                          Scheduler* scheduler = nullptr);
@@ -33,8 +36,8 @@ class TradingKernel {
   }
   void addAccount(Account account) { cache_.addAccount(std::move(account)); }
   void addExecutionClient(ExecutionClient& client,
-                          bool route_for_venue = false) {
-    execution_engine_.registerClient(client, route_for_venue);
+                          bool route_for_venue = false, bool default_route = false) {
+    execution_engine_.registerClient(client, route_for_venue, default_route);
   }
   void setMaxNotionalPerOrder(const InstrumentId& instrument_id,
                               Decimal max_notional) {
@@ -53,14 +56,18 @@ class TradingKernel {
 
   // Runs routing, risk checks, and client submission on the core thread
   void submitOrder(const SubmitOrder& order);
+  void cancelOrder(const CancelOrder& order);
   bool cancelTwap(const ClientOrderId& primary_order_id);
+  bool cancelVwap(const ClientOrderId& primary_order_id);
   void stopAlgorithms();
   const TwapExecutionState* twapExecution(const ClientOrderId& id) const;
+  const VwapExecutionState* vwapExecution(const ClientOrderId& id) const;
   void dispatch(RuntimeMessage message);
 
  private:
   void wireComponentEvents();
   void submitDirect(const SubmitOrder& order);
+  bool ownsAlgorithmOrderId(const ClientOrderId& id) const;
   void refreshOrderState(const ClientOrderId& id, bool terminal_failure = false);
   void process(const QuoteTick& message);
   void process(const TradeTick& message);
@@ -75,6 +82,12 @@ class TradingKernel {
   void process(const OrderRejected& event);
   void process(const OrderExpired& event);
   void process(const TradingStateChanged& event);
+  void process(const AccountState& event);
+  void process(const BookSyncStatus& event);
+  void process(const ExecutionConnectivity& event);
+  void process(const OrderCancelRejected& event);
+  void process(const OrderSubmissionUnknown& event);
+  void process(const OrderRecovered& event);
 
   MessageBus message_bus_;
   Cache cache_;
@@ -83,6 +96,7 @@ class TradingKernel {
   DataEngine data_engine_;
   ExecutionEngine execution_engine_;
   std::unique_ptr<TwapAlgorithm> twap_;
+  std::unique_ptr<VwapAlgorithm> vwap_;
   StrategyContext strategy_context_;
   Trader trader_;
 };

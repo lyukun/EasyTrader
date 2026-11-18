@@ -5,15 +5,18 @@
 namespace trading {
 
 ExecutionEngine::ExecutionEngine(Cache& cache, Portfolio& portfolio,
+                                 MessageBus& message_bus)
+    : cache_(cache), portfolio_(portfolio), message_bus_(message_bus) {}
+
+ExecutionEngine::ExecutionEngine(Cache& cache, Portfolio& portfolio,
                                  MessageBus& message_bus,
                                  ExecutionClient& default_client)
-    : cache_(cache), portfolio_(portfolio), message_bus_(message_bus) {
-  registerClient(default_client, true);
-  default_client_id_ = default_client.clientId();
+    : ExecutionEngine(cache, portfolio, message_bus) {
+  registerClient(default_client, true, true);
 }
 
 void ExecutionEngine::registerClient(ExecutionClient& client,
-                                     bool route_for_venue) {
+                                     bool route_for_venue, bool default_route) {
   if (client.clientId().empty() || client.accountId().empty() ||
       client.venue().empty()) {
     throw std::invalid_argument("execution client identity is invalid");
@@ -21,10 +24,14 @@ void ExecutionEngine::registerClient(ExecutionClient& client,
   if (clients_.contains(client.clientId())) {
     throw std::invalid_argument("execution client ID already exists");
   }
+  if (default_route && !default_client_id_.empty()) {
+    throw std::invalid_argument("default execution route already exists");
+  }
   clients_.emplace(client.clientId(), &client);
   if (route_for_venue) {
     venue_routes_.insert_or_assign(client.venue(), client.clientId());
   }
+  if (default_route) { default_client_id_ = client.clientId(); }
 }
 
 std::optional<ExecutionRoute> ExecutionEngine::route(
@@ -57,6 +64,21 @@ void ExecutionEngine::submit(const SubmitOrder& order,
   cache_.submitOrder(order.client_order_id, order.ts_init);
   // 通过 client 的线程池去提交
   client->second->submit(order);
+}
+
+void ExecutionEngine::cancel(const CancelOrder& command) {
+  const auto* order = cache_.order(command.client_order_id);
+  if (order == nullptr) {
+    throw std::invalid_argument("cancel order is not cached");
+  }
+  if (order->status != OrderStatus::Submitted &&
+      order->status != OrderStatus::Accepted &&
+      order->status != OrderStatus::PartiallyFilled) {
+    message_bus_.publish(OrderCancelRejected{command.client_order_id,
+                                            "order is not open", 0});
+    return;
+  }
+  clients_.at(order->execution_client_id)->cancel(command);
 }
 
 // execution engine 是最先收到回执的，需要先更新 cache 然后 publish event
