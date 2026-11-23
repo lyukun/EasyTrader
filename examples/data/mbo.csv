@@ -1,0 +1,8 @@
+ts_event,ts_init,sequence,symbol,venue,action,side,price,quantity,order_id,flags,trade_id
+1000,1000,1,BTC-USD,SIM,C,,0,0,0,2,
+1000,1000,1,BTC-USD,SIM,A,B,100.00,5,101,2,
+1000,1000,1,BTC-USD,SIM,A,S,100.02,5,201,3,
+1100,1100,2,BTC-USD,SIM,A,B,100.00,4,102,1,
+1200,1200,3,BTC-USD,SIM,E,,,5,101,1,HIST-1
+1300,1300,4,BTC-USD,SIM,E,,,1,102,1,HIST-2
+1400,1400,5,BTC-USD,SIM,E,,,1,102,1,HIST-3

@@ -102,6 +102,22 @@ are declared as Blade prebuilt static libraries. The unbounded queue references 
 which are linked through `BLADE_ROOT`; Blade's declared-dependency check reports
 these symbols as warnings on this macOS setup.
 
+## MBO backtesting
+
+Backtests reuse the live kernel with a virtual nanosecond clock and a simulated
+exchange. Stream MBO snapshots, order updates, cancellations and explicit
+executions from CSV; simulate FIFO queue position, latency, partial fills,
+GTC/IOC/FOK limits, market sweeps and maker/taker fees.
+
+```bash
+blade build //:backtest_demo //:backtest_test
+./blade-bin/backtest_demo examples/data/mbo.csv
+./blade-bin/backtest_test
+```
+
+See [MBO backtesting](docs/backtesting.md) for the CSV contract, strategy API,
+matching assumptions, performance benchmark and supported scope.
+
 ## Python strategies
 
 The optional `python_strategy` library embeds CPython 3.14 with pybind11. Run the

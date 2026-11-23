@@ -35,6 +35,10 @@ cc_library(
     srcs = [
         "src/adapters/book_sync.cpp",
         "src/adapters/fake/fake_clients.cpp",
+        "src/backtest/backtest_clock.cpp",
+        "src/backtest/backtest_engine.cpp",
+        "src/backtest/data_source.cpp",
+        "src/backtest/simulated_exchange.cpp",
         "src/cache/cache.cpp",
         "src/common/live_event_loop.cpp",
         "src/data/data_engine.cpp",
@@ -59,6 +63,18 @@ cc_library(
     hdrs = glob(["src/**/*.h"], exclude=["src/python/**/*.h", "src/adapters/binance/**/*.h"]),
     deps = [":folly", ":spdlog"],
     export_incs = ["src"],
+)
+
+cc_binary(
+    name = "backtest_demo",
+    srcs = ["src/backtest_main.cpp"],
+    deps = [":trading_core"],
+)
+
+cc_binary(
+    name = "backtest_test",
+    srcs = ["tests/backtest_test.cpp"],
+    deps = [":trading_core"],
 )
 
 cc_binary(

@@ -23,6 +23,14 @@ node.addStrategy(std::make_unique<trading::OrderBookImbalanceStrategy>(config));
 node.run();
 ```
 
+`BacktestEngine` provides the historical runtime boundary. It owns the same
+`TradingKernel`, a virtual `BacktestClock` implementing `Scheduler`, and a
+`SimulatedExchange` implementing `ExecutionClient`. CSV event groups run on one
+thread; exchange receipts enter its local `EventSink` queue and are dispatched
+after matching settles. Historical L3 books remain separate from simulated
+liquidity consumption and exchange FIFO queues. See
+[MBO backtesting](docs/backtesting.md) for event ordering, data and matching rules.
+
 The architecture follows five main rules:
 
 1. `TradingKernel` is the common core and owns every shared trading component.

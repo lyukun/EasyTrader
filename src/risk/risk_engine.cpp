@@ -50,7 +50,8 @@ std::optional<OrderDenied> RiskEngine::execute(
     return OrderDenied{order.client_order_id, "account is not cached",
                        order.ts_init};
   }
-  if (order.order_type != OrderType::Limit && !account->external_balances) {
+  if (order.order_type != OrderType::Limit && !account->external_balances &&
+      !config_.allow_simulated_market_orders) {
     return OrderDenied{order.client_order_id,
                        "market order risk pricing is not supported",
                        order.ts_init};
@@ -258,6 +259,14 @@ std::optional<std::int64_t> RiskEngine::calculateNotionalRaw(
     // an exchange execution-price cap; use a marketable IOC limit order for that.
     price = order.side == OrderSide::Buy ? (cpp_int(quote->ask.raw()) * 101 + 99) / 100
                                         : cpp_int(quote->bid.raw());
+    if (config_.allow_simulated_market_orders && order.side == OrderSide::Buy) {
+      if (const auto* book = cache_.orderBook(order.instrument_id)) {
+        const auto fills = book->simulateFills(order.side, order.quantity);
+        if (!fills.empty()) {
+          price = (cpp_int(fills.back().price.raw()) * 101 + 99) / 100;
+        }
+      }
+    }
   }
   const cpp_int notional =
       price * order.quantity.raw() *

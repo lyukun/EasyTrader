@@ -20,7 +20,7 @@ std::vector<BookLevel> copyLevels(const Levels& levels,
     if (result.size() == limit) {
       break;
     }
-    result.push_back(level);
+    result.push_back(BookLevel{price, {level.orders.begin(), level.orders.end()}});
   }
   return result;
 }
@@ -52,6 +52,27 @@ OrderBook::OrderBook(InstrumentId instrument_id, BookType book_type)
   if (instrument_id_.empty()) {
     throw std::invalid_argument("order book instrument ID must not be empty");
   }
+}
+
+OrderBook::OrderBook(const OrderBook& other)
+    : instrument_id_(other.instrument_id_), book_type_(other.book_type_),
+      sequence_(other.sequence_), ts_last_(other.ts_last_), update_count_(other.update_count_),
+      bids_(other.bids_), asks_(other.asks_) {
+  if (book_type_ != BookType::L3Mbo) { return; }
+  const auto index = [this](auto& levels) {
+    for (auto& [price, level] : levels) {
+      for (auto it = level.orders.begin(); it != level.orders.end(); ++it) {
+        order_locations_.emplace(it->order_id, OrderLocation{it->side, price, it});
+      }
+    }
+  };
+  index(bids_);
+  index(asks_);
+}
+
+OrderBook& OrderBook::operator=(const OrderBook& other) {
+  if (this != &other) { *this = OrderBook(other); }
+  return *this;
 }
 
 std::optional<BookError> OrderBook::applyDelta(const OrderBookDelta& delta) {
@@ -150,16 +171,16 @@ std::optional<BookError> OrderBook::updateQuote(const QuoteTick& quote) {
   } else {
     bids_.clear();
     bids_.emplace(quote.bid,
-                  BookLevel{quote.bid,
-                            {BookOrder{OrderSide::Buy, quote.bid, quote.bid_size, 1}}});
+                  InternalLevel{quote.bid,
+                            {BookOrder{OrderSide::Buy, quote.bid, quote.bid_size, 1}}, quote.bid_size.raw()});
   }
   if (quote.ask_size.isZero()) {
     asks_.clear();
   } else {
     asks_.clear();
     asks_.emplace(quote.ask,
-                  BookLevel{quote.ask,
-                            {BookOrder{OrderSide::Sell, quote.ask, quote.ask_size, 2}}});
+                  InternalLevel{quote.ask,
+                            {BookOrder{OrderSide::Sell, quote.ask, quote.ask_size, 2}}, quote.ask_size.raw()});
   }
   order_locations_.clear();
   updateMetadata(quote.sequence, quote.ts_event, false);
@@ -196,14 +217,14 @@ std::optional<BookError> OrderBook::applyOrder(const BookOrder& order,
         bids_.clear();
       } else {
         bids_.clear();
-        bids_.emplace(order.price, BookLevel{order.price, {order}});
+        bids_.emplace(order.price, InternalLevel{order.price, {order}, order.size.raw()});
       }
     } else {
       if (action == BookAction::Delete) {
         asks_.clear();
       } else {
         asks_.clear();
-        asks_.emplace(order.price, BookLevel{order.price, {order}});
+        asks_.emplace(order.price, InternalLevel{order.price, {order}, order.size.raw()});
       }
     }
     return std::nullopt;
@@ -214,13 +235,13 @@ std::optional<BookError> OrderBook::applyOrder(const BookOrder& order,
       if (action == BookAction::Delete) {
         bids_.erase(order.price);
       } else {
-        bids_.insert_or_assign(order.price, BookLevel{order.price, {order}});
+        bids_.insert_or_assign(order.price, InternalLevel{order.price, {order}, order.size.raw()});
       }
     } else {
       if (action == BookAction::Delete) {
         asks_.erase(order.price);
       } else {
-        asks_.insert_or_assign(order.price, BookLevel{order.price, {order}});
+        asks_.insert_or_assign(order.price, InternalLevel{order.price, {order}, order.size.raw()});
       }
     }
     return std::nullopt;
@@ -237,38 +258,41 @@ std::optional<BookError> OrderBook::applyOrder(const BookOrder& order,
   }
   if (location != order_locations_.end() && action == BookAction::Update &&
       location->second.side == order.side && location->second.price == order.price) {
-    if (order.side == OrderSide::Buy) {
-      auto& orders = bids_.at(order.price).orders;
-      const auto it = std::find_if(orders.begin(), orders.end(), [&order](const auto& existing) {
-        return existing.order_id == order.order_id;
-      });
-      if (it != orders.end()) {
-        *it = order;
-      }
-    } else {
-      auto& orders = asks_.at(order.price).orders;
-      const auto it = std::find_if(orders.begin(), orders.end(), [&order](const auto& existing) {
-        return existing.order_id == order.order_id;
-      });
-      if (it != orders.end()) {
-        *it = order;
-      }
+    auto& level = order.side == OrderSide::Buy ? bids_.at(order.price) : asks_.at(order.price);
+    const auto entry = location->second.entry;
+    const auto without = level.total_raw - entry->size.raw();
+    if (order.size.raw() > std::numeric_limits<std::uint64_t>::max() - without) {
+      return BookError::ArithmeticOverflow;
     }
+    level.total_raw = without + order.size.raw();
+    *entry = order;
     return std::nullopt;
   }
 
+  const auto target_total = order.side == OrderSide::Buy
+      ? (bids_.contains(order.price) ? bids_.at(order.price).total_raw : 0)
+      : (asks_.contains(order.price) ? asks_.at(order.price).total_raw : 0);
+  const auto replaced = location != order_locations_.end() && location->second.side == order.side &&
+                         location->second.price == order.price ? location->second.entry->size.raw() : 0;
+  if (order.size.raw() > std::numeric_limits<std::uint64_t>::max() - (target_total - replaced)) {
+    return BookError::ArithmeticOverflow;
+  }
   removeL3(order.order_id);
   if (order.side == OrderSide::Buy) {
-    auto [it, inserted] = bids_.try_emplace(order.price, BookLevel{order.price, {}});
+    auto [it, inserted] = bids_.try_emplace(order.price, InternalLevel{order.price, {}, 0});
     static_cast<void>(inserted);
     it->second.orders.push_back(order);
+    it->second.total_raw += order.size.raw();
+    order_locations_.insert_or_assign(order.order_id,
+        OrderLocation{order.side, order.price, std::prev(it->second.orders.end())});
   } else {
-    auto [it, inserted] = asks_.try_emplace(order.price, BookLevel{order.price, {}});
+    auto [it, inserted] = asks_.try_emplace(order.price, InternalLevel{order.price, {}, 0});
     static_cast<void>(inserted);
     it->second.orders.push_back(order);
+    it->second.total_raw += order.size.raw();
+    order_locations_.insert_or_assign(order.order_id,
+        OrderLocation{order.side, order.price, std::prev(it->second.orders.end())});
   }
-  order_locations_.insert_or_assign(order.order_id,
-                                    OrderLocation{order.side, order.price});
   return std::nullopt;
 }
 
@@ -280,8 +304,8 @@ void OrderBook::removeL3(BookOrderId order_id) {
   if (location->second.side == OrderSide::Buy) {
     auto level = bids_.find(location->second.price);
     if (level != bids_.end()) {
-      std::erase_if(level->second.orders,
-                    [order_id](const auto& order) { return order.order_id == order_id; });
+      level->second.total_raw -= location->second.entry->size.raw();
+      level->second.orders.erase(location->second.entry);
       if (level->second.orders.empty()) {
         bids_.erase(level);
       }
@@ -289,8 +313,8 @@ void OrderBook::removeL3(BookOrderId order_id) {
   } else {
     auto level = asks_.find(location->second.price);
     if (level != asks_.end()) {
-      std::erase_if(level->second.orders,
-                    [order_id](const auto& order) { return order.order_id == order_id; });
+      level->second.total_raw -= location->second.entry->size.raw();
+      level->second.orders.erase(location->second.entry);
       if (level->second.orders.empty()) {
         asks_.erase(level);
       }

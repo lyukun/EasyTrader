@@ -12,6 +12,8 @@ namespace trading {
 
 struct RiskEngineConfig {
   std::unordered_map<InstrumentId, Decimal> max_notional_per_order;
+  // Backtests reserve at the worst displayed sweep price, with the same 1% buffer.
+  bool allow_simulated_market_orders{false};
 };
 
 class RiskEngine {

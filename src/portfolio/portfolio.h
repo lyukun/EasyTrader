@@ -15,6 +15,7 @@ class Portfolio {
   void update(const QuoteTick& quote);
   void update(const TradeTick& trade);
   void update(const Bar& bar);
+  void update(const OrderBook& book);
 
   Decimal position(const AccountId& account_id,
                    const InstrumentId& instrument_id) const;

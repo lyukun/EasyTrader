@@ -249,9 +249,9 @@ void Cache::rejectOrder(const OrderRejected& event) {
 
 void Cache::expireOrder(const OrderExpired& event) {
   auto& state = orders_.at(event.client_order_id);
-  if (state.status != OrderStatus::Accepted &&
+  if (state.status != OrderStatus::Submitted && state.status != OrderStatus::Accepted &&
       state.status != OrderStatus::PartiallyFilled) {
-    throw std::logic_error("only open orders can expire");
+    throw std::logic_error("only submitted or open orders can expire");
   }
   if (event.ts_event < state.ts_last) {
     throw std::invalid_argument("expiry timestamp predates order state");

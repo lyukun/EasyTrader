@@ -7,6 +7,11 @@
 #include <boost/multiprecision/cpp_int.hpp>
 
 namespace trading {
+void Portfolio::update(const OrderBook& book) {
+  auto& prices = valuation_prices_[book.instrumentId()];
+  prices.bid = book.bestBidPrice();
+  prices.ask = book.bestAskPrice();
+}
 namespace {
 
 std::int64_t checkedScaledProduct(std::int64_t price_raw,

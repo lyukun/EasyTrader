@@ -38,6 +38,12 @@ TradingKernel::TradingKernel(RiskEngineConfig risk_config, Scheduler* scheduler)
 }
 
 void TradingKernel::wireComponentEvents() {
+  message_bus_.subscribe<OrderBookDeltas>([this](const auto& deltas) {
+    portfolio_.update(*cache_.orderBook(deltas.instrument_id));
+  });
+  message_bus_.subscribe<OrderBookDepth>([this](const auto& depth) {
+    portfolio_.update(*cache_.orderBook(depth.instrument_id));
+  });
   message_bus_.subscribe<QuoteTick>(
       [this](const auto& quote) { portfolio_.update(quote); });
   message_bus_.subscribe<TradeTick>(

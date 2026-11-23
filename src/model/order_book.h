@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <list>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -40,6 +41,10 @@ struct SimulatedFill {
 class OrderBook {
  public:
   OrderBook(InstrumentId instrument_id, BookType book_type);
+  OrderBook(const OrderBook& other);
+  OrderBook& operator=(const OrderBook& other);
+  OrderBook(OrderBook&&) noexcept = default;
+  OrderBook& operator=(OrderBook&&) noexcept = default;
 
   const InstrumentId& instrumentId() const { return instrument_id_; }
   BookType bookType() const { return book_type_; }
@@ -68,12 +73,19 @@ class OrderBook {
   std::optional<BookError> checkIntegrity() const;
 
  private:
-  using BidLevels = std::map<Price, BookLevel, std::greater<Price>>;
-  using AskLevels = std::map<Price, BookLevel>;
+  struct InternalLevel {
+    Price price;
+    std::list<BookOrder> orders;
+    std::uint64_t total_raw{0};
+    std::optional<Quantity> totalSize() const { return Quantity::fromRaw(total_raw); }
+  };
+  using BidLevels = std::map<Price, InternalLevel, std::greater<Price>>;
+  using AskLevels = std::map<Price, InternalLevel>;
 
   struct OrderLocation {
     OrderSide side;
     Price price;
+    std::list<BookOrder>::iterator entry;
   };
 
   std::optional<BookError> applyDeltaUnchecked(const OrderBookDelta& delta);
