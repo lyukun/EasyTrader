@@ -46,16 +46,28 @@ class SimulatedExchange final : public ExecutionClient {
 
  private:
   struct Entry {
+    // 历史挂单 ID；0 表示策略的模拟挂单。
     BookOrderId historical_id{0};
+    // 策略挂单 ID；历史挂单的此字段为空。
     ClientOrderId client_id;
+    // 历史行情中该挂单的剩余量（Quantity::raw() 单位）；模拟挂单为 0，
+    // 其剩余量保存在 RestingOrder::leaves。
     std::uint64_t historical_size{0};
+    // 已被策略模拟成交消耗、但尚未被历史更新抵扣的量（同上单位）。
+    // 此历史挂单可供模拟撮合的量为 historical_size - consumed。
     std::uint64_t consumed{0};
   };
   using Queue = std::list<Entry>;
   struct Level {
+    // 同一买卖方向、同一价格的挂单优先级队列，混合历史与策略挂单。
     Queue queue;
+    // 本档历史挂单可供模拟撮合的总量：sum(historical_size - consumed)。
+    // 不包含策略挂单的剩余量，单位为 Quantity::raw()。
     std::uint64_t available{0};
+    // 本档仍在排队的策略挂单数量，用于跳过无需撮合策略单的队列。
     std::size_t own_count{0};
+    // 重建快照时，本档最后插入的历史挂单位置；后续快照挂单插在其后，
+    // 保持快照顺序，并排在已有策略挂单之前。Clear 时重置。
     std::optional<Queue::iterator> snapshot_tail;
   };
   using Levels = std::map<Price, Level>;

@@ -383,6 +383,8 @@ void SimulatedExchange::cancelNow(const ClientOrderId& id) {
 
 std::pair<OrderBookDeltas, TradeTick> SimulatedExchange::process(
     const MboExecution& data) {
+  // 1. 校验回放顺序及被执行的历史挂单：必须已知、成交量合法且不超过
+  // 历史剩余量。价格和被动方向从该挂单的位置取得。
   auto& book = books_.at(data.instrument_id);
   validateSequence(book, data.sequence, false);
   const auto found = book.historical.find(data.order_id);
@@ -397,11 +399,13 @@ std::pair<OrderBookDeltas, TradeTick> SimulatedExchange::process(
   const auto location = found->second;
   auto& level = levels(book, location.side).at(location.price);
   auto& target = *location.entry;
+  // 2. 抵扣策略先前已模拟吃掉的流动性，避免同一份量再次驱动成交。
+  // 剩余 budget 是本次历史执行可用于撮合排在目标挂单前的策略单的量。
   const auto already_consumed = std::min(target.consumed, data.quantity.raw());
   auto budget = data.quantity.raw() - already_consumed;
-  // Fill own FIFO entries ahead of the executed historical order. If live
-  // external liquidity remains ahead, a non-FIFO historical execution gives
-  // no evidence that our order would fill: conservatively leave it resting.
+  // 3. 只检查同档位中排在目标历史挂单之前的节点，按队列顺序成交策略单。
+  // 若途中还有未耗尽的历史挂单，则本次执行未遵循这个队列的 FIFO 顺序；
+  // 无法证明后方策略单会成交，因此 blocked 后不再撮合后续策略单。
   bool blocked = false;
   std::vector<ClientOrderId> completed;
   for (auto it = level.queue.begin();
@@ -417,17 +421,22 @@ std::pair<OrderBookDeltas, TradeTick> SimulatedExchange::process(
     const auto amount = std::min(budget, resting.leaves);
     resting.leaves -= amount;
     budget -= amount;
+    // 策略单此前已挂在簿上，按 maker 计费并发送 OrderFilled。
     fill(resting.order, location.price, amount, true);
     if (resting.leaves == 0) {
       completed.push_back(it->client_id);
     }
   }
+  // 4. 历史簿仍按原始成交量减量，与策略本次实际成交多少无关。
+  // 同步抵扣 consumed，并用更新前后的可用量维护档位 available。
   level.available -= available(target);
   target.historical_size -= data.quantity.raw();
   target.consumed -= already_consumed;
   level.available += available(target);
   const auto size = Quantity::fromRaw(target.historical_size);
   const auto action = size.isZero() ? BookAction::Delete : BookAction::Update;
+  // 遍历结束后再移除已耗尽的历史单和已完全成交的策略单，避免遍历时
+  // 删除队列节点；未完全成交的策略单保留原排队位置。
   if (size.isZero()) {
     removeHistorical(book, data.order_id);
   }
@@ -435,6 +444,9 @@ std::pair<OrderBookDeltas, TradeTick> SimulatedExchange::process(
     eraseOrder(id);
   }
   book.sequence = data.sequence;
+  // 5. 返回历史执行对应的公开簿 Update/Delete 和行情 TradeTick，交给
+  // BacktestEngine 发布。主动方向取被动挂单方向的反面；TradeTick 本身
+  // 不再触发撮合，策略成交回报已由上面的 fill 单独发送。
   OrderBookDelta delta{
       data.instrument_id,
       action,
