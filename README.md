@@ -11,7 +11,7 @@ A small live-trading architecture inspired by NautilusTrader. It demonstrates:
 - typed, synchronous `MessageBus` dispatch inside the core thread;
 - an `Actor` lifecycle abstraction;
 - multiple asynchronous producers feeding one consumer through
-  an unbounded `folly::UMPSCQueue`;
+  three unbounded `folly::UMPSCQueue` inputs for system, execution, and market data;
 - application logging through `spdlog` with configurable levels;
 - fake market data and execution clients running on a Folly CPU executor;
 - a Binance Spot HTTPS/WSS adapter with book recovery, order reconciliation,

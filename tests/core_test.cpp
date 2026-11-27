@@ -968,14 +968,17 @@ void testSynchronousSubmissionThreadOwnership() {
           "cross-thread synchronous submission changed core state");
 }
 
-void testLiveEventLoopBatchPriority() {
+void testLiveEventLoopDomainPriority() {
   trading::LiveEventLoop event_loop;
   std::vector<trading::RuntimeMessage> messages{
       trading::QuoteTick{}, trading::OrderAccepted{}, trading::TradeTick{},
       trading::TradingStateChanged{}, trading::OrderFilled{}, trading::Bar{},
       trading::OrderUpdated{}, trading::OrderBookDeltas{}, trading::OrderCanceled{},
       trading::OrderBookDepth{}, trading::OrderDenied{}, trading::OrderRejected{},
-      trading::OrderExpired{}, trading::TradingStateChanged{}, trading::QuoteTick{}};
+      trading::OrderExpired{}, trading::TradingStateChanged{}, trading::QuoteTick{},
+      trading::AccountState{}, trading::BookSyncStatus{}, trading::ExecutionConnectivity{},
+      trading::OrderCancelRejected{}, trading::OrderSubmissionUnknown{},
+      trading::OrderRecovered{}};
   std::vector<std::uint64_t> received;
   event_loop.bind([&](trading::RuntimeMessage message) {
     received.push_back(std::visit([](const auto& event) { return event.ts_event; },
@@ -991,21 +994,22 @@ void testLiveEventLoopBatchPriority() {
   event_loop.scheduleAfter(std::chrono::seconds(2), [&] { event_loop.stop(); });
   event_loop.run();
   require(received == std::vector<std::uint64_t>{4, 14, 2, 5, 7, 9, 11, 12, 13,
-                                               1, 3, 6, 8, 10, 15},
-          "batch priority changed same-priority order or misclassified an event");
+                                               16, 18, 19, 20, 21,
+                                               1, 3, 6, 8, 10, 15, 17},
+          "domain priority changed domain FIFO order or misclassified an event");
 }
 
-void testLiveEventLoopBatchBoundary() {
+void testLiveEventLoopExecutionBypassesDataBacklog() {
   trading::LiveEventLoop event_loop;
   constexpr std::uint64_t quote_count = 200;
   std::vector<std::uint64_t> received;
   event_loop.bind([&](trading::RuntimeMessage message) {
     received.push_back(std::visit([](const auto& event) { return event.ts_event; },
                                  message));
-    if (received.size() == 1) {
+    if (received.size() == 2) {
       event_loop.send(trading::OrderAccepted{"LATE", "SIM", 0});
     }
-    if (received.size() == quote_count + 1) {
+    if (received.size() == quote_count + 2) {
       event_loop.stop();
     }
   });
@@ -1014,18 +1018,44 @@ void testLiveEventLoopBatchBoundary() {
     quote.ts_event = i;
     event_loop.send(quote);
   }
+  // An execution event at ingress must bypass even a multi-batch data backlog.
+  event_loop.send(trading::OrderAccepted{"QUEUED", "SIM", quote_count + 1});
   event_loop.scheduleAfter(std::chrono::seconds(2), [&] { event_loop.stop(); });
   event_loop.run();
 
-  std::vector<std::uint64_t> expected;
+  std::vector<std::uint64_t> expected{quote_count + 1};
   for (std::uint64_t i = 1; i <= quote_count; ++i) {
     expected.push_back(i);
-    if (i == 128) {
+    if (i == 1) {
       expected.push_back(0);
     }
   }
   require(received == expected,
-          "late execution event did not wait for and lead the next batch");
+          "queued or handler-produced execution event waited behind data backlog");
+}
+
+void testLiveEventLoopFlushDomains() {
+  trading::LiveEventLoop event_loop;
+  std::vector<std::uint64_t> received;
+  event_loop.bind([&](trading::RuntimeMessage message) {
+    received.push_back(std::visit([](const auto& event) { return event.ts_event; }, message));
+    if (received.size() == 1) {
+      trading::TradingStateChanged state{};
+      state.ts_event = 4;
+      event_loop.send(state);
+    }
+  });
+  trading::QuoteTick quote{};
+  quote.ts_event = 1;
+  event_loop.send(quote);
+  event_loop.send(trading::OrderAccepted{"ORDER", "SIM", 2});
+  trading::TradingStateChanged state{};
+  state.ts_event = 3;
+  event_loop.send(state);
+  event_loop.flush();
+  event_loop.flush();
+  require(received == std::vector<std::uint64_t>{3, 4, 2, 1},
+          "flush missed a domain or failed to recheck system priority");
 }
 
 void testLiveEventLoopYieldsToTimers() {
@@ -1084,17 +1114,22 @@ void testUnboundedLiveEventLoopIngress() {
   constexpr std::size_t total_count = 2 * first_batch_count;
   trading::LiveEventLoop event_loop;
   const auto owner = std::this_thread::get_id();
-  std::vector<std::size_t> next_sequence(producer_count, 0);
+  constexpr std::size_t domain_count = 3;
+  std::vector<std::size_t> next_sequence(producer_count * domain_count, 0);
   std::size_t received = 0;
   bool valid = true;
   std::promise<void> resume;
   const auto resumed = resume.get_future().share();
   event_loop.bind([&](trading::RuntimeMessage message) {
-    const auto& event = std::get<trading::OrderAccepted>(message);
-    const auto producer = std::stoul(event.client_order_id);
+    const auto sequence = std::visit([](const auto& event) { return event.ts_event; }, message);
+    const auto producer = sequence / (2 * batch_size);
+    const auto offset = sequence % (2 * batch_size);
+    const std::size_t domain = std::holds_alternative<trading::TradingStateChanged>(message) ? 0 :
+                              std::holds_alternative<trading::OrderAccepted>(message) ? 1 : 2;
     valid = valid && std::this_thread::get_id() == owner &&
             producer < producer_count &&
-            event.ts_event == next_sequence[producer]++;
+            offset % domain_count == domain &&
+            offset / domain_count == next_sequence[producer * domain_count + domain]++;
     if (++received == first_batch_count) {
 
       // Release producers from a timer after the first drain has finished
@@ -1108,8 +1143,14 @@ void testUnboundedLiveEventLoopIngress() {
   const auto send_batch = [&](std::size_t producer, std::size_t begin) {
     for (std::size_t sequence = begin; sequence < begin + batch_size;
          ++sequence) {
-      require(event_loop.send(trading::OrderAccepted{std::to_string(producer),
-                                                     "SIM", sequence}),
+      trading::RuntimeMessage message;
+      switch (sequence % domain_count) {
+        case 0: message = trading::TradingStateChanged{}; break;
+        case 1: message = trading::OrderAccepted{}; break;
+        case 2: message = trading::QuoteTick{}; break;
+      }
+      std::visit([&](auto& event) { event.ts_event = producer * 2 * batch_size + sequence; }, message);
+      require(event_loop.send(std::move(message)),
               "unbounded event loop rejected an incoming event");
     }
   };
@@ -1139,10 +1180,14 @@ void testUnboundedLiveEventLoopIngress() {
   for (auto& worker : workers) {
     worker.get();
   }
+  for (std::size_t producer = 0; producer < producer_count; ++producer) {
+    for (std::size_t domain = 0; domain < domain_count; ++domain) {
+      valid = valid && next_sequence[producer * domain_count + domain] ==
+                          (2 * batch_size + domain_count - 1 - domain) / domain_count;
+    }
+  }
   require(
-      valid && received == total_count &&
-          next_sequence ==
-              std::vector<std::size_t>(producer_count, 2 * batch_size),
+      valid && received == total_count,
       "MPSC ingress lost, duplicated, reordered, or failed to wake for events");
 }
 
@@ -1303,8 +1348,9 @@ int main() {
     testSynchronousStrategySubmission();
     testSynchronousDenialCallbackSubmission();
     testSynchronousSubmissionThreadOwnership();
-    testLiveEventLoopBatchPriority();
-    testLiveEventLoopBatchBoundary();
+    testLiveEventLoopDomainPriority();
+    testLiveEventLoopExecutionBypassesDataBacklog();
+    testLiveEventLoopFlushDomains();
     testLiveEventLoopYieldsToTimers();
     testLiveEventLoopHandlerFailure();
     testUnboundedLiveEventLoopIngress();

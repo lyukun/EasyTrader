@@ -20,9 +20,8 @@ namespace trading {
 
 struct TradingNodeConfig {
   std::size_t io_threads{3};
-  // Zero runs until stop(). FIFO preserves event order across all live clients.
+  // Zero runs until stop().
   std::chrono::milliseconds run_duration{0};
-  bool prioritize_events{false};
   RiskEngineConfig risk{};
   struct FactoryRegistration {
     std::string name;

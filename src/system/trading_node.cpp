@@ -35,7 +35,7 @@ TradingNodeConfig& TradingNodeConfig::addClientFactory(
 
 TradingNode::TradingNode(TradingNodeConfig config)
     : config_(std::move(config)), io_executor_(validateConfig(config_)),
-      event_loop_(config_.prioritize_events), kernel_(config_.risk, &event_loop_) {
+      kernel_(config_.risk, &event_loop_) {
   const ClientContext context{event_loop_, io_executor_};
   for (const auto& entry : config_.client_factories) {
     // Factories construct clients and metadata; only Node starts their workers.

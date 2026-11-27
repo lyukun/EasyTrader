@@ -1,43 +1,43 @@
 #include "common/live_event_loop.h"
 
-#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace trading {
 namespace {
 
 constexpr std::size_t kMaxDrainBatchSize = 128;
 
-int priority(const RuntimeMessage& message) {
+enum class Domain { System, Execution, Data };
+
+Domain domain(const RuntimeMessage& message) {
   return std::visit([](const auto& event) {
     using T = std::decay_t<decltype(event)>;
     if constexpr (std::is_same_v<T, TradingStateChanged>) {
-      return 2;
+      return Domain::System;
     } else if constexpr (std::is_same_v<T, OrderAccepted> ||
                          std::is_same_v<T, OrderUpdated> ||
                          std::is_same_v<T, OrderFilled> ||
                          std::is_same_v<T, OrderCanceled> ||
                          std::is_same_v<T, OrderDenied> ||
                          std::is_same_v<T, OrderRejected> ||
-                         std::is_same_v<T, OrderExpired>) {
-      return 1;
+                         std::is_same_v<T, OrderExpired> ||
+                         std::is_same_v<T, AccountState> ||
+                         std::is_same_v<T, ExecutionConnectivity> ||
+                         std::is_same_v<T, OrderCancelRejected> ||
+                         std::is_same_v<T, OrderSubmissionUnknown> ||
+                         std::is_same_v<T, OrderRecovered>) {
+      return Domain::Execution;
     } else {
       static_assert(std::is_same_v<T, QuoteTick> ||
                     std::is_same_v<T, TradeTick> ||
                     std::is_same_v<T, Bar> ||
                     std::is_same_v<T, OrderBookDeltas> ||
                     std::is_same_v<T, OrderBookDepth> ||
-                    std::is_same_v<T, AccountState> ||
-                    std::is_same_v<T, BookSyncStatus> ||
-                    std::is_same_v<T, ExecutionConnectivity> ||
-                    std::is_same_v<T, OrderCancelRejected> ||
-                    std::is_same_v<T, OrderSubmissionUnknown> ||
-                    std::is_same_v<T, OrderRecovered>);
-      return 0;
+                    std::is_same_v<T, BookSyncStatus>);
+      return Domain::Data;
     }
   }, message);
 }
@@ -47,8 +47,13 @@ int priority(const RuntimeMessage& message) {
 void LiveEventLoop::bind(Handler handler) { handler_ = std::move(handler); }
 
 bool LiveEventLoop::send(RuntimeMessage message) {
+  const auto target = domain(message);
   auto queued = std::make_unique<RuntimeMessage>(std::move(message));
-  queue_.enqueue(std::move(queued));
+  switch (target) {
+    case Domain::System: system_queue_.enqueue(std::move(queued)); break;
+    case Domain::Execution: execution_queue_.enqueue(std::move(queued)); break;
+    case Domain::Data: data_queue_.enqueue(std::move(queued)); break;
+  }
   scheduleDrain();
   return true;
 }
@@ -96,30 +101,31 @@ void LiveEventLoop::cancel(TimerId timer_id) noexcept {
   timers_.erase(timer_id);
 }
 
+bool LiveEventLoop::empty() const {
+  return system_queue_.empty() && execution_queue_.empty() && data_queue_.empty();
+}
+
+bool LiveEventLoop::dequeue(std::unique_ptr<RuntimeMessage>& message) {
+  // Match the parent's biased select: system, execution, then data.
+  // Recheck priorities for every event, including events sent by a handler.
+  return system_queue_.try_dequeue(message) ||
+         execution_queue_.try_dequeue(message) || data_queue_.try_dequeue(message);
+}
+
 void LiveEventLoop::drain() noexcept {
   if (callback_error_) {
     return;
   }
 
   try {
-    std::vector<std::unique_ptr<RuntimeMessage>> batch;
-    batch.reserve(kMaxDrainBatchSize);
+    std::size_t processed = 0;
     std::unique_ptr<RuntimeMessage> message;
-    while (batch.size() < kMaxDrainBatchSize && queue_.try_dequeue(message)) {
-      batch.push_back(std::move(message));
+    while (processed < kMaxDrainBatchSize && dequeue(message)) {
+      handler_(std::move(*message));
+      ++processed;
     }
 
-    if (prioritize_events_) {
-      std::stable_sort(batch.begin(), batch.end(), [](const auto& lhs, const auto& rhs) {
-        return priority(*lhs) > priority(*rhs);
-      });
-    }
-
-    for (auto& event : batch) {
-      handler_(std::move(*event));
-    }
-
-    if (batch.size() == kMaxDrainBatchSize) {
+    if (processed == kMaxDrainBatchSize) {
 
       // Keep the wakeup reservation while yielding to the event loop
       event_base_.runInLoop([this] { drain(); });
@@ -127,7 +133,7 @@ void LiveEventLoop::drain() noexcept {
     }
 
     drain_scheduled_.exchange(false, std::memory_order_acq_rel);
-    if (!queue_.empty()) {
+    if (!empty()) {
       scheduleDrain();
     }
   } catch (...) {
@@ -150,7 +156,7 @@ void LiveEventLoop::flush() {
   if (std::this_thread::get_id() != owner_) {
     throw std::logic_error("event ingress must be flushed on the core thread");
   }
-  while (!queue_.empty() && !callback_error_) { drain(); }
+  while (!empty() && !callback_error_) { drain(); }
   if (callback_error_) { std::rethrow_exception(callback_error_); }
 }
 

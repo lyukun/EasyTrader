@@ -58,7 +58,7 @@ component and strategy callback runs on the same core thread.
 | --- | --- | --- |
 | `TradingNode` | Live runtime, adapter composition, and lifecycle | Trading rules |
 | `EventSink` | Adapter-facing port for runtime messages | Scheduling policy |
-| `LiveEventLoop` | Unbounded MPSC ingress, FIFO or configured priority dispatch | Domain validation |
+| `LiveEventLoop` | Three unbounded MPSC inputs, domain FIFO and priority dispatch | Domain validation |
 | `TradingKernel` | Common-core ownership and typed runtime dispatch | Venue protocol logic |
 | `DataEngine` | Validates data, updates the cache, then publishes | Portfolio accounting |
 | `RiskEngine` | Pre-trade validation, trading state, inflight reservations | Venue acceptance |
@@ -77,7 +77,7 @@ component and strategy callback runs on the same core thread.
 ## Client factories and Node lifecycle
 
 `TradingNode` in `system` is shared by simulation and live adapters. Its runtime
-configuration contains executor size, optional run duration, ingress ordering,
+configuration contains executor size, optional run duration,
 central risk configuration, and named `ClientFactory` registrations. It has no
 exchange-specific members or protocol branches. Zero duration runs until `stop()`.
 
@@ -124,7 +124,7 @@ cleanup of the others. The original startup or callback error is preserved.
 Nodes and strategies are constructed and destroyed on their owning core thread.
 
 The simulation convenience function `makeFakeNodeConfig()` selects a
-`FakeClientFactory`, priority ingress, and a 500 ms run. Simulation tick count,
+`FakeClientFactory` and a 500 ms run. Simulation tick count,
 tick interval, and notional defaults live in `FakeClientConfig`, rather than in
 the generic runtime config. `SpotClientFactory` selects Binance clients;
 `execution_enabled=false` creates only public market data. Adapter-specific Node
@@ -138,19 +138,34 @@ subclasses are not required.
 `folly::CPUThreadPoolExecutor`. They send domain events through `EventSink`
 instead of mutating the cache or portfolio or calling strategy handlers.
 
-`LiveEventLoop` takes up to 128 messages from its single MPSC queue per batch.
-Nodes default to FIFO ingress. With `prioritize_events=true`, as selected by
-`makeFakeNodeConfig()`, it stably sorts the batch by priority: trading-state changes
-first, order events second, and market data last. Messages with equal priority retain their dequeue
-order. Messages arriving while a batch executes wait for a later batch; priority
-does not move them ahead of queued messages outside the current batch. Full
-batches schedule a continuation through `EventBase`, allowing timers and other
-callbacks to run between batches. Handler errors stop the loop and propagate
-to its caller.
+`LiveEventLoop` has three unbounded `folly::UMPSCQueue` inputs, all consumed
+on the same core thread. Events are classified by domain:
 
-The ingress queue is an unbounded `folly::UMPSCQueue`. `send()` returns `true`
-after enqueueing; sustained producer overload grows memory usage, and allocation
-failures propagate to the caller.
+| Queue | Events |
+| --- | --- |
+| System | `TradingStateChanged` |
+| Execution | All order lifecycle and recovery events, `AccountState`, `ExecutionConnectivity` |
+| Market data | `QuoteTick`, `TradeTick`, `Bar`, `OrderBookDeltas`, `OrderBookDepth`, `BookSyncStatus` |
+
+Before each dispatch the loop checks system, execution, then market data, matching
+the parent's biased channel selection. Each queue preserves its dequeue order;
+there is no global FIFO across domains. Connectivity stays with execution events,
+and book synchronization status stays with book data, preserving their producer
+order within each domain. An execution event can bypass a market-data backlog,
+including when it arrives during a drain. A higher-priority event arriving after
+its queue was checked waits for the next selection; the current handler completes
+synchronously.
+
+Each drain handles at most 128 events, then schedules a continuation through
+`EventBase` so timers and other callbacks can run between drains. Selection uses
+strict domain priority, with no per-domain quota; sustained system or execution
+traffic can delay market data, as in the parent runner. All domains share one
+wakeup reservation, and shutdown flushing drains all three queues. Handler errors
+stop the loop and propagate to its caller.
+
+`send()` returns `true` after enqueueing. All three queues are unbounded;
+sustained producer overload grows memory usage, and allocation failures propagate
+to the caller.
 
 `MessageBus` asserts thread ownership. Strategies call
 `context().submitOrder(order)` synchronously on the core thread. The context
@@ -158,8 +173,8 @@ invokes `TradingKernel::submitOrder` directly, including routing, risk checks,
 and the execution-client call. TWAP and VWAP targets enter their algorithms
 synchronously; their child orders run on the core thread, immediately or through
 timers according to the execution plan.
-Orders never enter the event queue; only incoming
-market data, lifecycle events, and trading-state events use that queue.
+Order submission stays synchronous; incoming market data, execution events,
+and trading-state events enter their domain queues.
 
 Local route and risk denials publish `OrderDenied` before `submitOrder` returns.
 Strategy request state must therefore be established before submission. Venue
@@ -807,8 +822,8 @@ accepts a snapshot only if it bridges all retained updates. Initial REST depth i
 limited by `depth_limit`; levels beyond that seed are known only after updates.
 
 Recovery sends `BookSyncStatus{ready=false}`, the complete clear/add snapshot,
-each buffered diff, then `BookSyncStatus{ready=true}`. A live node uses FIFO
-ingress, so the completion marker cannot overtake the replay. These notifications
+each buffered diff, then `BookSyncStatus{ready=true}`. These messages share the
+market-data FIFO queue, so the completion marker cannot overtake the replay. These notifications
 describe synchronization progress; they do not control order submission. Strategies
 receive each complete snapshot or incremental batch and can submit orders during
 recovery replay, subject to normal risk checks and execution-client availability.
@@ -884,7 +899,7 @@ required. Values remain subject to the core's nine-decimal fixed-point range.
 `binance_adapter_test` exercises signed requests and subscriptions, snapshot
 bridging and replay ordering, submissions during book recovery, ambiguous submissions, REST/UDS
 deduplication, partial fills, multi-currency fees, cancellation, missed fills after
-disconnect, order restoration, market parameters, and FIFO ingress without keys.
+disconnect, order restoration, market parameters, and FIFO within the execution domain without keys.
 `binance_demo --public-check` checks real public REST connectivity. Authenticated
 testnet order acceptance requires the user's testnet credentials and a separate
 explicit trading strategy.

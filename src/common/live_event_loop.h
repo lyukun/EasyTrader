@@ -19,9 +19,6 @@ class LiveEventLoop final : public EventSink, public Scheduler {
  public:
   using Handler = std::function<void(RuntimeMessage)>;
 
-  explicit LiveEventLoop(bool prioritize_events = true)
-      : prioritize_events_(prioritize_events) {}
-
   void bind(Handler handler);
   bool send(RuntimeMessage message) override;
   TimerId scheduleAfter(std::chrono::milliseconds delay, Callback callback) override;
@@ -33,9 +30,14 @@ class LiveEventLoop final : public EventSink, public Scheduler {
  private:
   void scheduleDrain();
   void drain() noexcept;
+  bool empty() const;
+  bool dequeue(std::unique_ptr<RuntimeMessage>& message);
 
   folly::EventBase event_base_;
-  folly::UMPSCQueue<std::unique_ptr<RuntimeMessage>, false> queue_;
+  using Queue = folly::UMPSCQueue<std::unique_ptr<RuntimeMessage>, false>;
+  Queue system_queue_;
+  Queue execution_queue_;
+  Queue data_queue_;
   std::atomic<bool> drain_scheduled_{false};
   Handler handler_;
   std::thread::id owner_{std::this_thread::get_id()};
@@ -43,7 +45,6 @@ class LiveEventLoop final : public EventSink, public Scheduler {
   std::unordered_map<TimerId, std::shared_ptr<Callback>> timers_;
   bool timers_stopped_{false};
   std::exception_ptr callback_error_;
-  bool prioritize_events_;
 };
 
 }  // namespace trading

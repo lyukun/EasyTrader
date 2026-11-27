@@ -31,7 +31,6 @@ ClientComponents FakeClientFactory::create(const ClientContext& context) const {
 TradingNodeConfig makeFakeNodeConfig(FakeClientConfig clients, std::chrono::milliseconds duration) {
   TradingNodeConfig result;
   result.run_duration = duration;
-  result.prioritize_events = true;
   result.addClientFactory("SIM", std::make_shared<FakeClientFactory>(std::move(clients)));
   return result;
 }

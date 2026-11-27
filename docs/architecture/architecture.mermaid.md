@@ -79,7 +79,7 @@ component and strategy callback runs on the same core thread.
 | --- | --- | --- |
 | `TradingNode` | Live runtime, adapter composition, and lifecycle | Trading rules |
 | `EventSink` | Adapter-facing port for runtime messages | Scheduling policy |
-| `LiveEventLoop` | Unbounded MPSC ingress and serialized draining | Domain validation |
+| `LiveEventLoop` | Three unbounded MPSC inputs, domain FIFO and priority dispatch | Domain validation |
 | `TradingKernel` | Common-core ownership and typed runtime dispatch | Venue protocol logic |
 | `DataEngine` | Validates data, updates the cache, then publishes | Portfolio accounting |
 | `RiskEngine` | Pre-trade validation, trading state, inflight reservations | Venue acceptance |
@@ -94,7 +94,7 @@ component and strategy callback runs on the same core thread.
 ## Client factories and Node lifecycle
 
 `TradingNode` in `system` is shared by simulation and live adapters. Its runtime
-configuration contains executor size, optional run duration, ingress ordering,
+configuration contains executor size, optional run duration,
 central risk configuration, and named `ClientFactory` registrations. It has no
 exchange-specific members or protocol branches. Zero duration runs until `stop()`.
 
@@ -141,7 +141,7 @@ cleanup of the others. The original startup or callback error is preserved.
 Nodes and strategies are constructed and destroyed on their owning core thread.
 
 The simulation convenience function `makeFakeNodeConfig()` selects a
-`FakeClientFactory`, priority ingress, and a 500 ms run. Simulation tick count,
+`FakeClientFactory` and a 500 ms run. Simulation tick count,
 tick interval, and notional defaults live in `FakeClientConfig`, rather than in
 the generic runtime config. `SpotClientFactory` selects Binance clients;
 `execution_enabled=false` creates only public market data. Adapter-specific Node
@@ -152,16 +152,18 @@ subclasses are not required.
 ```mermaid
 sequenceDiagram
     participant Producer as Adapter worker
-    participant Queue as Unbounded MPSC queue
+    participant Queue as System / execution / data MPSC queues
     participant Runner as LiveEventLoop
     participant Kernel as TradingKernel
     participant Engine as Selected engine
     participant Bus as MessageBus
     participant Strategy as Strategy callback
 
-    Producer->>Queue: send(RuntimeMessage)
+    Producer->>Queue: send(RuntimeMessage) to its domain queue
     Producer-->>Producer: continue asynchronously
     Queue->>Runner: schedule drain once
+    Runner->>Queue: poll system, execution, then data
+    Queue-->>Runner: next event in domain FIFO order
     Runner->>Kernel: dispatch(next RuntimeMessage)
     Kernel->>Engine: validate and update state
     Engine->>Bus: publish(event)
@@ -172,13 +174,42 @@ sequenceDiagram
     Kernel-->>Runner: process next queued event
 ```
 
+`LiveEventLoop` has three unbounded `folly::UMPSCQueue` inputs, all consumed
+on the same core thread. Events are classified by domain:
+
+| Queue | Events |
+| --- | --- |
+| System | `TradingStateChanged` |
+| Execution | All order lifecycle and recovery events, `AccountState`, `ExecutionConnectivity` |
+| Market data | `QuoteTick`, `TradeTick`, `Bar`, `OrderBookDeltas`, `OrderBookDepth`, `BookSyncStatus` |
+
+Before each dispatch the loop checks system, execution, then market data, matching
+the parent's biased channel selection. Each queue preserves its dequeue order;
+there is no global FIFO across domains. Connectivity stays with execution events,
+and book synchronization status stays with book data, preserving their producer
+order within each domain. An execution event can bypass a market-data backlog,
+including when it arrives during a drain. A higher-priority event arriving after
+its queue was checked waits for the next selection; the current handler completes
+synchronously.
+
+Each drain handles at most 128 events, then schedules a continuation through
+`EventBase` so timers and other callbacks can run between drains. Selection uses
+strict domain priority, with no per-domain quota; sustained system or execution
+traffic can delay market data, as in the parent runner. All domains share one
+wakeup reservation, and shutdown flushing drains all three queues. Handler errors
+stop the loop and propagate to its caller.
+
+`send()` returns `true` after enqueueing. All three queues are unbounded;
+sustained producer overload grows memory usage, and allocation failures propagate
+to the caller.
+
 `MessageBus` asserts thread ownership. Strategies call
 `context().submitOrder(order)` synchronously on the core thread. The context
 invokes `TradingKernel::submitOrder` directly, including routing, risk checks,
 and the execution-client call. TWAP targets enter the algorithm synchronously;
 its first child is immediate and later children run on core-thread timers.
-Orders never enter the event queue; only incoming
-market data, lifecycle events, and trading-state events use that queue.
+Order submission stays synchronous; incoming market data, execution events,
+and trading-state events enter their domain queues.
 
 Local route and risk denials publish `OrderDenied` before `submitOrder` returns.
 Strategy request state must therefore be established before submission. Venue

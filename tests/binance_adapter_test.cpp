@@ -436,8 +436,8 @@ void journalRestart() {
   std::filesystem::remove(options.order_journal_path + ".lock");
 }
 
-void fifoIngress() {
-  LiveEventLoop loop(false);
+void domainFifoIngress() {
+  LiveEventLoop loop;
   std::vector<int> order;
   loop.bind([&](RuntimeMessage event) {
     if (std::holds_alternative<BookSyncStatus>(event)) { order.push_back(1); }
@@ -451,7 +451,8 @@ void fifoIngress() {
   loop.send(ExecutionConnectivity{"BINANCE", true, 0});
   loop.send(OrderFilled{});
   loop.run();
-  require(order == std::vector<int>({1, 2, 3, 4}), "live ingress reordered recovery events");
+  require(order == std::vector<int>({2, 3, 4, 1}),
+          "execution ingress reordered connectivity and order lifecycle events");
 }
 
 void genericNodeFactory() {
@@ -486,7 +487,7 @@ int main() {
     dataRecovery();
     executionAndAccounting();
     journalRestart();
-    fifoIngress();
+    domainFifoIngress();
     genericNodeFactory();
     std::cout << "BINANCE_ADAPTER_TESTS_PASSED\n";
     return 0;
